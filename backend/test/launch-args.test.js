@@ -63,8 +63,8 @@ if (update || !fs.existsSync(SNAPSHOT_PATH)) {
 // ── Agent args shape ──────────────────────────────────────────────────────────
 console.log('Ely.by agent args:');
 const agentArgs = buildElyByAgentArgs(elybyLaunch);
-check('javaagent points at the resolved jar with =ely.by', () =>
-  assert.strictEqual(agentArgs[0], `-javaagent:${elybyLaunch.jarPath}=ely.by`));
+check('javaagent points at the resolved jar with the full Ely.by API root', () =>
+  assert.strictEqual(agentArgs[0], `-javaagent:${elybyLaunch.jarPath}=https://authserver.ely.by/api/authlib-injector`));
 check('includes prefetched metadata', () =>
   assert.ok(agentArgs.some(a => a === `-Dauthlibinjector.yggdrasil.prefetched=${elybyLaunch.prefetchB64}`)));
 check('includes noShowServerName', () =>

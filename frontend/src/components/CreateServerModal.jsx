@@ -192,6 +192,7 @@ function VersionAutocomplete({ value, onChange, serverType }) {
   const [isOpen, setIsOpen] = useState(false);
   const [search, setSearch] = useState(value || '');
   const [highlightedIdx, setHighlightedIdx] = useState(-1);
+  const [loadFailed, setLoadFailed] = useState(false);
   const inputRef = useRef(null);
   const listRef = useRef(null);
   const containerRef = useRef(null);
@@ -204,20 +205,25 @@ function VersionAutocomplete({ value, onChange, serverType }) {
     onChange('');
     setHighlightedIdx(-1);
 
+    setLoadFailed(false);
+
+    // Switching type twice quickly must not let the first type's list land last:
+    // it selected a version the chosen type doesn't have.
+    let cancelled = false;
     fetch(`http://localhost:3001/api/versions/${serverType}`)
-      .then(r => r.json())
+      .then(r => (r.ok ? r.json() : Promise.reject(new Error('unavailable'))))
       .then(data => {
-        if (Array.isArray(data)) {
-          setVersions(data);
-          // Auto-select first version
-          if (data.length > 0) {
-            setSearch(data[0]);
-            onChange(data[0]);
-          }
+        if (cancelled) return;
+        setVersions(data);
+        // Auto-select first version
+        if (data.length > 0) {
+          setSearch(data[0]);
+          onChange(data[0]);
         }
       })
-      .catch(() => setVersions([]))
-      .finally(() => setLoading(false));
+      .catch(() => { if (!cancelled) setLoadFailed(true); })
+      .finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
   }, [serverType]);
 
   const filteredVersions = versions.filter(v =>
@@ -278,7 +284,8 @@ function VersionAutocomplete({ value, onChange, serverType }) {
           value={search}
           onChange={(e) => {
             setSearch(e.target.value);
-            onChange(e.target.value);
+            // Half a version number isn't a choice; Create stays off until it is.
+            onChange(versions.includes(e.target.value.trim()) ? e.target.value.trim() : '');
             setIsOpen(true);
             setHighlightedIdx(-1);
           }}
@@ -326,7 +333,7 @@ function VersionAutocomplete({ value, onChange, serverType }) {
                 ))
               ) : (
                 <div className="px-4 py-6 text-center text-sm text-[var(--c-text-muted)]">
-                  No versions found for this server type.
+                  {loadFailed ? "Couldn't load the versions. Check your connection, then pick the server type again." : 'No matching version.'}
                 </div>
               )}
             </div>

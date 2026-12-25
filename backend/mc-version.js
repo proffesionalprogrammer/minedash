@@ -75,7 +75,18 @@ function mcToNeoforgePrefix(mcVersion) {
   return null;
 }
 
+// The build to install out of NeoForge's release directories: stable builds
+// before betas, then the highest build number. The maven listing's own order
+// is alphabetical, where 21.1.99 comes after 21.1.200.
+function newestNeoforgeBuild(names, prefix) {
+  const stable = (n) => !/[a-z]/i.test(n);
+  return names
+    .filter(n => n.startsWith(prefix))
+    .sort((a, b) => (stable(b) - stable(a)) || compareVersionsDesc(a, b))[0] || null;
+}
+
 module.exports = {
+  newestNeoforgeBuild,
   isReleaseVersion,
   compareVersionsDesc,
   normalizeMcVersion,

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useCallback, useMemo } from 'react';
-import { Terminal } from 'lucide-react';
+import { Terminal, ArrowDown } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import CrashBanner from './console/CrashBanner';
 import ConsoleSearchBar from './console/ConsoleSearchBar';
@@ -18,7 +18,7 @@ import { getSuggestions } from './console/mcCommands';
 // This file owns the socket subscription, the rolling 500-line buffer, the
 // search/filter state, command history (Up/Down), and the recursive
 // autocomplete dropdown.
-function ConsoleViewer({ serverId, socket }) {
+function ConsoleViewer({ serverId, socket, onError }) {
   const [logs, setLogs] = useState([]);
   const [command, setCommand] = useState('');
   const [sending, setSending] = useState(false);
@@ -35,7 +35,10 @@ function ConsoleViewer({ serverId, socket }) {
   // levelFilters: which levels to SHOW. Empty == show all.
   const [levelFilters, setLevelFilters] = useState(() => new Set());
   const [currentMatchIdx, setCurrentMatchIdx] = useState(0);
-  const bottomRef = useRef(null);
+  // Follow new output only while the user is at the bottom. Scrolling up to read
+  // something pauses it; "Latest" (or scrolling back down) resumes.
+  const [following, setFollowing] = useState(true);
+  const followingRef = useRef(true);
   const containerRef = useRef(null);
   const inputRef = useRef(null);
   const suggestionsRef = useRef(null);
@@ -44,15 +47,21 @@ function ConsoleViewer({ serverId, socket }) {
   useEffect(() => {
     setLogs([]);
     setCrashBanner(null);
-    fetch(`http://localhost:3001/api/servers/${serverId}/logs`)
-      .then(res => res.json())
-      .then(history => { if (Array.isArray(history) && history.length > 0) setLogs(history); })
-      .catch(err => console.error('Failed to fetch log history:', err));
-
+    let cancelled = false;
     // Server startup floods hundreds of console chunks per second; rendering
     // a 500-line list per chunk locks up the UI. Buffer incoming lines and
     // flush at most ~12 times a second.
     let pending = [];
+    const loadHistory = () => fetch(`http://localhost:3001/api/servers/${serverId}/logs`)
+      .then(res => res.json())
+      .then(history => {
+        if (cancelled || !Array.isArray(history)) return;
+        // The history already holds whatever arrived over the socket meanwhile.
+        pending = [];
+        setLogs(history);
+      })
+      .catch(err => console.error('Failed to fetch log history:', err));
+    loadHistory();
     let flushTimer = null;
     const flush = () => {
       flushTimer = null;
@@ -75,7 +84,11 @@ function ConsoleViewer({ serverId, socket }) {
 
     socket.on(`console_${serverId}`, handleLog);
     socket.on(`crash_detected_${serverId}`, handleCrash);
+    // Lines printed while the connection was down never reached us.
+    socket.on('connect', loadHistory);
     return () => {
+      cancelled = true;
+      socket.off('connect', loadHistory);
       socket.off(`console_${serverId}`, handleLog);
       socket.off(`crash_detected_${serverId}`, handleCrash);
       if (flushTimer) clearTimeout(flushTimer);
@@ -85,9 +98,25 @@ function ConsoleViewer({ serverId, socket }) {
   useEffect(() => {
     // While a search is active the user is reading the result — don't yank
     // them to the bottom when new log lines arrive.
-    if (searchQuery) return;
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    if (searchQuery || !followingRef.current) return;
+    // The log pane only: scrollIntoView also scrolls every parent, which threw
+    // the whole page down on each new line.
+    const el = containerRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
   }, [logs, searchQuery]);
+
+  const handleScroll = () => {
+    const el = containerRef.current;
+    if (!el) return;
+    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+    if (atBottom === followingRef.current) return;
+    followingRef.current = atBottom;
+    setFollowing(atBottom);
+  };
+  const jumpToLatest = () => {
+    const el = containerRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  };
 
   // Build search regex + the list of currently-visible lines that match it.
   const searchRegex = useMemo(() => buildSearchRegex(searchQuery, useRegex), [searchQuery, useRegex]);
@@ -272,10 +301,10 @@ function ConsoleViewer({ serverId, socket }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ command: command.trim().replace(/^\//, '') }),
       });
-      if (!res.ok) throw new Error('Failed to send command');
+      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'Failed to send command');
       setCommand('');
     } catch (err) {
-      console.error(err);
+      onError?.(err.message);
     }
     setSending(false);
   };
@@ -309,9 +338,19 @@ function ConsoleViewer({ serverId, socket }) {
         onDismiss={() => setCrashBanner(null)}
       />
 
+      <div className="relative flex-1 min-h-0 flex flex-col">
+      {!following && !searchQuery && (
+        <button
+          onClick={jumpToLatest}
+          className="absolute bottom-3 right-5 z-10 flex items-center gap-1.5 px-3 py-1.5 bg-[var(--c-surface-1)] border border-[var(--c-border)] hover:border-[#00AF5C]/40 text-[var(--c-text-primary)] rounded-xl text-xs font-bold shadow-[0_8px_30px_rgba(0,0,0,0.5)] transition-colors"
+        >
+          <ArrowDown size={13} className="text-[#00AF5C]" /> Latest
+        </button>
+      )}
       <div
         ref={containerRef}
-        className="flex-1 overflow-y-auto p-4 font-mono text-sm text-[var(--c-log-text)] space-y-1 custom-scrollbar scroll-smooth"
+        onScroll={handleScroll}
+        className="flex-1 overflow-y-auto p-4 font-mono text-sm text-[var(--c-log-text)] space-y-1 custom-scrollbar"
       >
         {logs.length === 0 ? (
           <div className="text-[var(--c-text-muted)] italic h-full flex items-center justify-center font-sans font-medium">
@@ -334,7 +373,7 @@ function ConsoleViewer({ serverId, socket }) {
             />
           ))
         )}
-        <div ref={bottomRef} />
+      </div>
       </div>
 
       {/* Command input with recursive autocomplete */}
@@ -385,7 +424,9 @@ function ConsoleViewer({ serverId, socket }) {
             onBlur={() => { setTimeout(() => setShowSuggestions(false), 150); }}
             placeholder="Type a command (e.g. /time set day)..."
             className="flex-1 bg-[var(--c-base)] border border-[var(--c-border)] focus:border-[#00AF5C] rounded-xl px-4 py-2 text-sm text-[var(--c-text-primary)] outline-none font-mono placeholder-[var(--c-text-muted)] transition-all focus:ring-2 focus:ring-[#00AF5C]/10"
-            disabled={sending}
+            // Read-only rather than disabled: disabling it drops the focus, so
+            // you had to click back in after every command.
+            readOnly={sending}
             autoComplete="off"
           />
           <button

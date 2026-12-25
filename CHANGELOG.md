@@ -2,6 +2,30 @@
 
 All notable changes to MineDash are listed here. The version-specific section for whichever release you're running is shown in the "What's new" popup the first time MineDash starts after an update.
 
+## v1.5.0 — 2026-12-25
+
+### Added
+
+- **See and manage installed plugins on Paper servers.** The Plugins tab has a new **Installed** list where you can turn plugins off, delete them, or drop in a .jar. It works offline too.
+- **Force stop** for servers that hang. If a server is still running 15 seconds after you press Stop, the button changes to Force stop.
+- **Play modded instances offline.** Once a Fabric, Forge or NeoForge instance has been launched, it no longer needs a connection to start.
+- **Any image works as a server icon.** MineDash resizes it for you.
+
+### Fixed
+
+- **Paper servers can be created again.** Paper shut down the service MineDash used to download them. Searching for and installing plugins works again too.
+- **Closing MineDash now saves your servers.** Running servers used to be cut off without saving, or kept running in the background. MineDash now stops them properly first, also before installing an update.
+- **Fabric, Forge and NeoForge servers now install on every PC.** The first start used to crash MineDash if Node.js wasn't installed. A failed install no longer leaves the server stuck as "online".
+- **Automatic backups keep going after a restart.** They used to stop for good the first time the server restarted.
+- **Your servers, instances and accounts are safe from bad timing.** A crash or a full drive while saving could wipe those lists. MineDash now keeps a backup copy and recovers by itself.
+- **A failed restore or storage move no longer loses files.** Your current files stay in place until the new ones are ready.
+- **Pressing Stop is never treated as a crash**, so a stopped server no longer starts itself again.
+- **Deleting a running Forge or NeoForge server really stops it.**
+- **The console no longer jumps around.** Scroll up to read and it stays there. The command box also stays selected after you send a command.
+- **If your graphics card or PC runs out of memory, MineDash no longer blames a mod.** It turns off the shader pack or lowers the memory setting instead.
+- **More NeoForge and Fabric mod conflicts are recognised** and fixed automatically.
+- Data packs go into the world your server is using, special characters in the server message show correctly, and mods no longer show as installed when only an add-on for them is.
+
 ## v1.4.3 — 2026-11-14
 
 ### Fixed

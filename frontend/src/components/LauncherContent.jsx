@@ -6,6 +6,7 @@ import { VersionRow } from './VersionRow';
 import Tooltip from './Tooltip';
 import ModalPortal from './ModalPortal';
 import { TITLEBAR_OFFSET } from '../lib/titlebar';
+import { bestVersion } from '../lib/modrinthVersions';
 
 const TYPES = [
   { key: 'mod',          label: 'Mods',           icon: Box        },
@@ -133,7 +134,11 @@ export default function LauncherContent({ loader, version, instanceId, onError, 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [installsMap, scopeKey]);
 
-  const search = async (q, p = 0, sort = sortIndex, attempt = 0) => {
+  // Only the newest search may show its results — a slow answer for the Mods tab
+  // used to land in Resource Packs.
+  const searchSeq = useRef(0);
+  const search = async (q, p = 0, sort = sortIndex, attempt = 0, seq = ++searchSeq.current) => {
+    if (seq !== searchSeq.current) return;
     setLoading(true);
     try {
       const params = new URLSearchParams({
@@ -152,6 +157,7 @@ export default function LauncherContent({ loader, version, instanceId, onError, 
       const ct = r.headers.get('content-type') || '';
       if (!ct.includes('application/json')) throw new Error('Backend returned non-JSON — is the dev backend up to date?');
       const d = await r.json();
+      if (seq !== searchSeq.current) return;
       if (!r.ok) throw new Error(d.error || 'Search failed');
       setResults(d.hits || []);
       setTotalHits(d.total_hits || 0);
@@ -161,8 +167,9 @@ export default function LauncherContent({ loader, version, instanceId, onError, 
       // retry once after a short delay before showing the user an error —
       // the second attempt almost always succeeds, and avoids the "you have
       // to type something to retrigger search" UX the previous build had.
+      if (seq !== searchSeq.current) return;
       if (attempt === 0) {
-        setTimeout(() => search(q, p, sort, 1), 1500);
+        setTimeout(() => search(q, p, sort, 1, seq), 1500);
         return; // leave loading=true; the retry will flip it
       }
       onError?.(err.message); setResults([]); setTotalHits(0);
@@ -290,11 +297,7 @@ export default function LauncherContent({ loader, version, instanceId, onError, 
       if (!vct.includes('application/json')) throw new Error('Backend returned non-JSON — is the dev backend up to date?');
       const vs = await vr.json();
       if (!vr.ok || !Array.isArray(vs) || vs.length === 0) throw new Error('No compatible version found');
-      vs.sort((a, b) => {
-        const p = { release: 0, beta: 1, alpha: 2 };
-        return (p[a.version_type] ?? 3) - (p[b.version_type] ?? 3);
-      });
-      const best = vs[0];
+      const best = bestVersion(vs);
       const file = best.files.find(f => f.primary) || best.files[0];
       if (!file) throw new Error('No downloadable file');
 

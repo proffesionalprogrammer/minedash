@@ -355,13 +355,13 @@ export default function InstancesSection({
         setInstances(prev => prev.filter(i => i.id !== id));
       } catch (err) {
         const inst = instances.find(i => i.id === id);
-        failed.push(inst?.displayName || id);
+        failed.push(id);
         onError?.(`Couldn't delete ${inst?.displayName || 'an instance'}: ${err.message}`);
       }
     }
     setBulkBusy(false);
     if (failed.length === 0) exitSelect();
-    else { setConfirmBulkDelete(false); setSelectedIds(new Set(instances.filter(i => failed.includes(i.displayName)).map(i => i.id))); }
+    else { setConfirmBulkDelete(false); setSelectedIds(new Set(failed)); }
   };
 
   const selectedCount = selectedIds.size;

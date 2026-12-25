@@ -6,7 +6,7 @@ import Tooltip from './Tooltip';
 import ModalPortal from './ModalPortal';
 import { TITLEBAR_OFFSET } from '../lib/titlebar';
 
-export default function ServersList({ servers, onSelect, onCreateClick, onJoinClick }) {
+export default function ServersList({ servers, onSelect, onCreateClick, onJoinClick, onError }) {
   const [search, setSearch] = useState('');
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [deleting, setDeleting] = useState(false);
@@ -57,8 +57,9 @@ export default function ServersList({ servers, onSelect, onCreateClick, onJoinCl
       const res = await fetch(`http://localhost:3001/api/servers/${deleteTarget.id}`, { method: 'DELETE' });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to delete server');
+      if (data.warning) onError?.(data.warning);
     } catch (err) {
-      console.error(err);
+      onError?.(err.message);
     }
     setDeleting(false);
     setDeleteTarget(null);
@@ -262,7 +263,8 @@ export default function ServersList({ servers, onSelect, onCreateClick, onJoinCl
                 >
                   <div className="w-20 h-20 bg-[var(--c-base)] rounded-xl overflow-hidden border border-[var(--c-border)] flex-shrink-0 flex items-center justify-center">
                     <img
-                      src={`http://localhost:3001/api/servers/${server.id}/icon.png`}
+                      key={server.iconUpdatedAt || 0}
+                      src={`http://localhost:3001/api/servers/${server.id}/icon.png?t=${server.iconUpdatedAt || 0}`}
                       alt="Icon"
                       className="w-full h-full object-cover"
                       onError={(e) => {

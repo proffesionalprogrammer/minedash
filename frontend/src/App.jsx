@@ -14,6 +14,8 @@ import ChangelogHistoryModal from './components/ChangelogHistoryModal';
 import Tooltip from './components/Tooltip';
 import ConnectIndicator from './components/ConnectIndicator';
 import LaunchConsole from './components/LaunchConsole';
+import ErrorBoundary from './components/ErrorBoundary';
+import { bestVersion } from './lib/modrinthVersions';
 import { AlertCircle, X, Gamepad2, Server, Compass, Boxes, Settings, WifiOff } from 'lucide-react';
 import { AnimatePresence, LayoutGroup, motion } from 'framer-motion';
 
@@ -316,9 +318,13 @@ function App() {
   }, []);
   useEffect(() => { fetchInstalledProfiles(); }, [fetchInstalledProfiles]);
 
+  const errorTimer = useRef(null);
   const showError = useCallback((msg) => {
     setError(msg);
-    setTimeout(() => setError(null), 5000);
+    // One timer for the toast on screen: the previous error's timer used to
+    // hide this one early.
+    clearTimeout(errorTimer.current);
+    errorTimer.current = setTimeout(() => setError(null), 5000);
   }, []);
 
   // Launch session lifted here so navigating to Servers and back preserves
@@ -485,7 +491,8 @@ function App() {
     // Track both the AbortController (for the quick version-lookup + kickoff
     // fetches) and the sessionId once the backend hands one back, so cancel can
     // tell the server-side install to stop.
-    serverInstallAborts.current[toastId] = { controller, sessionId: null };
+    const job = { controller, sessionId: null, cancelled: false };
+    serverInstallAborts.current[toastId] = job;
     upsertToast({
       id: toastId,
       kind: 'server',
@@ -498,11 +505,7 @@ function App() {
       const vr = await fetch(`http://localhost:3001/api/modrinth/project/${hit.project_id}/versions`, { signal: controller.signal });
       const vs = await vr.json();
       if (!vr.ok || !Array.isArray(vs) || vs.length === 0) throw new Error('No version found for this modpack');
-      vs.sort((a, b) => {
-        const rank = { release: 0, beta: 1, alpha: 2 };
-        return (rank[a.version_type] ?? 3) - (rank[b.version_type] ?? 3);
-      });
-      const best = vs[0];
+      const best = bestVersion(vs);
       const file = (best.files || []).find(f => f.primary) || (best.files || [])[0];
       if (!file?.url) throw new Error('Modpack version has no downloadable file');
 
@@ -514,12 +517,17 @@ function App() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: file.url, name: hit.title, ram: 4 }),
-        signal: controller.signal,
+        // Not abortable: once sent, the backend is building the server, and only
+        // the sessionId in the answer can stop it.
       });
       const cd = await cr.json();
       if (!cr.ok || !cd.sessionId) throw new Error(cd.error || 'Server install failed to start');
       const sessionId = cd.sessionId;
-      if (serverInstallAborts.current[toastId]) serverInstallAborts.current[toastId].sessionId = sessionId;
+      job.sessionId = sessionId;
+      if (job.cancelled) {
+        fetch(`http://localhost:3001/api/servers/from-modpack-url/${sessionId}`, { method: 'DELETE' }).catch(() => {});
+        return;
+      }
 
       // Watch the progress channel until the install reaches a terminal state.
       const channel = `modpack_install_${sessionId}`;
@@ -549,7 +557,7 @@ function App() {
     } catch (err) {
       // User-initiated cancel: the toast is already removed by the cancel
       // handler, so don't flip it into an error state.
-      if (err.name === 'AbortError') return;
+      if (err.name === 'AbortError' || job.cancelled) return;
       upsertToast({
         id: toastId,
         phase: 'error',
@@ -567,6 +575,7 @@ function App() {
   const cancelServerInstall = useCallback((toastId) => {
     const entry = serverInstallAborts.current[toastId];
     if (entry) {
+      entry.cancelled = true;
       try { entry.controller.abort(); } catch {}
       if (entry.sessionId) {
         fetch(`http://localhost:3001/api/servers/from-modpack-url/${entry.sessionId}`, { method: 'DELETE' }).catch(() => {});
@@ -611,7 +620,7 @@ function App() {
 
   useEffect(() => {
     fetch('http://localhost:3001/api/launcher/settings')
-      .then(r => r.json())
+      .then(r => (r.ok ? r.json() : Promise.reject(new Error('settings unavailable'))))
       .then(d => setLauncherSettings(d))
       .catch(() => {});
   }, []);
@@ -638,7 +647,8 @@ function App() {
     fetchServers();
 
     const handleServerCreated = (newServer) => {
-      setServers((prev) => [...prev, newServer]);
+      // The 3 s poll may have listed it already.
+      setServers((prev) => (prev.some(s => s.id === newServer.id) ? prev : [...prev, newServer]));
     };
 
     const handleStatusChange = ({ id, status }) => {
@@ -670,6 +680,8 @@ function App() {
       fetch('http://localhost:3001/api/servers')
         .then(r => r.json())
         .then(data => {
+          // An error body isn't a list — rendering it blanked the app.
+          if (!Array.isArray(data)) return;
           const json = JSON.stringify(data);
           if (json === lastServersJsonRef.current) return;
           lastServersJsonRef.current = json;
@@ -700,6 +712,7 @@ function App() {
     try {
       const res = await fetch('http://localhost:3001/api/servers');
       const data = await res.json();
+      if (!res.ok || !Array.isArray(data)) throw new Error(data?.error || `HTTP ${res.status}`);
       setServers(data);
     } catch (err) {
       console.error('Error fetching servers:', err);
@@ -740,6 +753,7 @@ function App() {
       <AppHeader view={view} onChange={setView} accountMenuProps={accountMenuProps} online={online} />
 
       <main className="flex-1 flex flex-col overflow-hidden bg-[var(--c-base)] z-10 relative">
+        <ErrorBoundary key={view === 'servers' ? `servers-${selectedServer?.id || 'list'}` : view}>
         <AnimatePresence mode="wait">
           {view === 'play' ? (
             <motion.div
@@ -865,10 +879,12 @@ function App() {
                 onSelect={setSelectedServer}
                 onCreateClick={() => setIsCreateModalOpen(true)}
                 onJoinClick={() => setIsJoinModalOpen(true)}
+                onError={showError}
               />
             </motion.div>
           )}
         </AnimatePresence>
+        </ErrorBoundary>
       </main>
 
       <AnimatePresence>

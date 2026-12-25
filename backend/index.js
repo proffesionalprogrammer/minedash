@@ -13,7 +13,7 @@ const cors = require('cors');
 const fs = require('fs-extra');
 const path = require('path');
 const { spawn, exec, execSync } = require('child_process');
-const osu = require('node-os-utils');
+const { EventEmitter } = require('events');
 const multer = require('multer');
 const extract = require('extract-zip');
 const AdmZip = require('adm-zip');
@@ -21,9 +21,13 @@ const archiver = require('archiver');
 const axios = require('axios');
 const os = require('os');
 const net = require('net');
-const pidusage = require('pidusage');
 const crypto = require('crypto');
 const { ensureAuthlibInjector, jarPath: authlibJarPathFor } = require('./authlib-injector');
+const { readJson, writeJsonAtomic, createQueue } = require('./json-store');
+const { downloadFile } = require('./download');
+const { identifyBySha1 } = require('./modrinth-identify');
+const processTree = require('./process-tree');
+const paper = require('./paper');
 
 // ─── Crash guards ─────────────────────────────────────────────────────────────
 // The backend is the single lifeline for the whole app: if this process dies,
@@ -146,6 +150,12 @@ app.use((req, res, next) => {
 });
 app.use(cors(corsOptions));
 app.use(express.json());
+// While the data folder is being moved, and from then until the restart, this
+// process still points at the old location: anything it wrote would be lost.
+app.use((req, res, next) => {
+  if (!storageFrozen || ['GET', 'HEAD', 'OPTIONS'].includes(req.method) || req.path === '/api/shutdown') return next();
+  res.status(409).json({ error: storageMigrationActive ? "MineDash's data folder is being moved. Wait for it to finish." : "MineDash's data folder was moved. Restart MineDash first." });
+});
 
 // ─── Data Directory (supports packaged Electron via MINEDASH_DATA_DIR) ─────────
 // In development:  data lives in backend/ alongside the source
@@ -208,27 +218,15 @@ setInterval(async () => {
       ramTotal: Math.round(totalMem) + ' MB'
     });
 
-    // Emit per-server memory stats using pidusage
-    // Prefer the discovered Java PID over the spawned process PID
+    // Per-server memory, from the real JVM once it's been found.
     for (const id in activeProcesses) {
-      const proc = activeProcesses[id];
-      if (proc && proc.pid) {
-        const targetPid = serverJavaPids[id] || proc.pid;
-        try {
-          const stats = await pidusage(targetPid);
-          const memMB = Math.round(stats.memory / (1024 * 1024));
-          const memPercent = ((stats.memory / os.totalmem()) * 100).toFixed(1);
-          const cpuPercent = Math.round(stats.cpu);
-          io.emit(`server_memory_${id}`, {
-            ram: memMB + ' MB',
-            ramPercent: memPercent + '%',
-            cpu: cpuPercent + '%'
-          });
-        } catch (e) {
-          // Process may have just exited, emit 0
-          io.emit(`server_memory_${id}`, { ram: '0 MB', ramPercent: '0%', cpu: '0%' });
-        }
-      }
+      const pid = serverJavaPids[id] || activeProcesses[id]?.pid;
+      if (!pid) continue; // still installing
+      const bytes = (await processTree.memoryOf(pid)) || 0;
+      io.emit(`server_memory_${id}`, {
+        ram: Math.round(bytes / (1024 * 1024)) + ' MB',
+        ramPercent: ((bytes / os.totalmem()) * 100).toFixed(1) + '%',
+      });
     }
   } catch (err) {
     console.error("Stats Error:", err);
@@ -246,6 +244,18 @@ const RUNTIMES_DIR = path.join(DATA_DIR, 'runtimes');
 // Ensure dirs exist
 fs.ensureDirSync(INSTANCES_DIR);
 fs.ensureDirSync(BACKUPS_DIR);
+
+// A restore swaps the server folder in two renames (see the restore route). If
+// MineDash died between them, the original is still beside the empty slot.
+try {
+  for (const name of fs.readdirSync(INSTANCES_DIR)) {
+    if (name.endsWith('_restore_tmp')) fs.remove(path.join(INSTANCES_DIR, name)).catch(() => {});
+    if (!name.endsWith('_restore_old')) continue;
+    const original = path.join(INSTANCES_DIR, name.slice(0, -'_restore_old'.length));
+    if (fs.existsSync(original)) fs.remove(path.join(INSTANCES_DIR, name)).catch(() => {});
+    else fs.renameSync(path.join(INSTANCES_DIR, name), original);
+  }
+} catch (e) { console.warn('[MineDash] restore cleanup skipped:', e.message); }
 
 // ─── Java Discovery ───────────────────────────────────────────────────────────
 let _javaExe = null;
@@ -469,9 +479,39 @@ const serverJavaPids = {}; // Maps server id -> actual Java process PID
 // Read by startProcess + the install* helpers so each server uses its own JDK.
 const serverJavaPaths = {}; // Maps server id -> absolute java(.exe) path
 const allChildProcesses = new Set(); // Every spawned child proc, for clean shutdown
+const startingServers = new Set(); // Between "Start" and the process existing (Java download, …)
+const busyServers = new Map(); // id -> why it can't be started right now (restoring, repairing, …)
+const stopRequested = new Set(); // Stopped on purpose — not a crash, so never auto-restarted
+const pendingRestarts = new Set(); // Stopping only to be started again
+const mismatchAllowed = new Set(); // User chose to start on whatever Java is installed
+let shuttingDown = false;
 
-// Auto-backup interval handles (serverId → NodeJS interval)
+// Raw console output per server, for code that waits on a line ("Saved the game").
+const consoleOutput = new EventEmitter();
+consoleOutput.setMaxListeners(0);
+
+// Auto-backup timers (serverId → { timer })
 const autoBackupIntervals = {};
+
+const httpError = (status, message, extra = {}) => Object.assign(new Error(message), { status, extra });
+
+// Append to a server's console: kept in the buffer the Overview tab loads and
+// sent to whoever is watching. Emitting alone lost the line on the next visit.
+function serverLog(id, text) {
+  if (!activeLogs[id]) activeLogs[id] = [];
+  activeLogs[id].push(text);
+  if (activeLogs[id].length > 500) activeLogs[id].shift();
+  io.emit(`console_${id}`, text);
+}
+
+// Write a console command. The pipe can close between our check and the write.
+function sendCommand(proc, command) {
+  try {
+    if (!proc?.stdin || proc.stdin.writable === false) return false;
+    proc.stdin.write(`${command}\n`);
+    return true;
+  } catch (_) { return false; }
+}
 
 
 // ─── Crash Pattern Definitions ────────────────────────────────────────────────
@@ -489,7 +529,7 @@ const CRASH_PATTERNS = [
   {
     test: (t) => /Address already in use/i.test(t),
     type: 'port',
-    message: 'Port 25565 is already in use by another program or server. Change the port in Server Options.',
+    message: "This server's port is already in use by another program or server. Change server-port in Options → Properties.",
     tab: 'options',
   },
   {
@@ -593,35 +633,20 @@ const taskLastFireKey = {}; // taskId -> "YYYY-M-D-H-M"
 async function runScheduledTask(serverId, task) {
   try {
     if (task.type === 'backup') {
+      serverLog(serverId, `[Scheduled] Backup "${task.name}" started.\n`);
       await createAutoBackup(serverId);
-      io.emit(`console_${serverId}`, `[Scheduled] Backup "${task.name}" triggered.\n`);
     } else if (task.type === 'restart') {
-      io.emit(`console_${serverId}`, `[Scheduled] Restart "${task.name}" triggered.\n`);
-      const proc = activeProcesses[serverId];
-      if (proc) {
-        proc.stdin.write('stop\n');
-        // Wait for shutdown, then start again (mirror the /restart endpoint pattern at a distance — best-effort).
-        const waitStop = new Promise((resolve) => {
-          const check = setInterval(() => {
-            if (!activeProcesses[serverId]) { clearInterval(check); resolve(); }
-          }, 500);
-          setTimeout(() => { clearInterval(check); resolve(); }, 60000);
-        });
-        await waitStop;
-      }
-      // Start (will be a no-op if the server doesn't exist / was deleted)
-      const servers = await getServers();
-      const cfg = servers.find(s => s.id === serverId);
-      if (cfg) startProcess(serverId, cfg, path.join(INSTANCES_DIR, serverId));
+      serverLog(serverId, `[Scheduled] Restart "${task.name}" triggered.\n`);
+      await restartServer(serverId);
     } else if (task.type === 'command') {
       const proc = activeProcesses[serverId];
-      if (proc && task.command) {
-        proc.stdin.write(task.command.replace(/^\//, '') + '\n');
-        io.emit(`console_${serverId}`, `[Scheduled] Ran "${task.command}" (${task.name})\n`);
+      if (proc && task.command && sendCommand(proc, task.command.replace(/^\//, ''))) {
+        serverLog(serverId, `[Scheduled] Ran "${task.command}" (${task.name})\n`);
       }
     }
   } catch (err) {
     console.error(`[MineDash Schedule] Task ${task.id} failed:`, err.message);
+    serverLog(serverId, `[Scheduled] "${task.name}" failed: ${err.message}\n`);
   }
 }
 
@@ -645,99 +670,134 @@ function checkScheduledTasks() {
   }).catch(() => {});
 }
 
-// Tick at the top of every minute, aligned for predictability.
-function startScheduleEngine() {
-  const align = () => {
-    const ms = (60 - new Date().getSeconds()) * 1000 - new Date().getMilliseconds();
-    setTimeout(() => {
-      checkScheduledTasks();
-      setInterval(checkScheduledTasks, 60 * 1000);
-    }, ms);
-  };
-  align();
-}
-startScheduleEngine();
+// Checked every 15 s; taskLastFireKey makes sure a task fires once per minute.
+// A single tick per minute drifts, and one that lands at :59.999 and next at
+// :00.001 a minute later skips a whole minute — and whatever was due in it.
+setInterval(checkScheduledTasks, 15 * 1000);
 
 // ─── Auto-Backup Helpers ──────────────────────────────────────────────────────
-async function createAutoBackup(serverId) {
-  const serverBackupsDir = path.join(BACKUPS_DIR, serverId);
+const backupsRunning = new Set();
+
+// Resolves true once the server's console prints a match for `re`, or false
+// after `ms` (a hung server must not block the backup forever).
+function waitForConsole(id, re, ms) {
+  return new Promise((resolve) => {
+    const done = (hit) => { clearTimeout(timer); consoleOutput.off(id, onText); resolve(hit); };
+    const onText = (text) => { if (re.test(text)) done(true); };
+    const timer = setTimeout(() => done(false), ms);
+    consoleOutput.on(id, onText);
+  });
+}
+
+// Zip a server into BACKUPS_DIR/<id>/<name>. Used by the Backups tab, the
+// auto-backup timer and scheduled backups. Written as `.part` and renamed when
+// complete, so an interrupted backup never shows up as one you could restore.
+async function createBackup(serverId, backupName, level) {
+  if (backupsRunning.has(serverId)) throw httpError(409, 'A backup of this server is already running.');
+  backupsRunning.add(serverId);
   const serverPath = path.join(INSTANCES_DIR, serverId);
-  await fs.ensureDir(serverBackupsDir);
-
-  const backupName = `auto-backup-${Date.now()}.zip`;
-  const backupPath = path.join(serverBackupsDir, backupName);
-  const mcProcess = activeProcesses[serverId];
-  const isRunning = !!mcProcess;
-
+  const backupPath = path.join(BACKUPS_DIR, serverId, backupName);
+  const partPath = `${backupPath}.part`;
+  const proc = activeProcesses[serverId];
+  const live = !!proc && !proc.placeholder;
   try {
-    if (isRunning) {
-      mcProcess.stdin.write('save-off\n');
-      mcProcess.stdin.write('save-all flush\n');
-      io.emit(`console_${serverId}`, '[Backup] Auto-backup: flushing world data...\n');
-      await new Promise(resolve => setTimeout(resolve, 2500));
+    if (!await fs.pathExists(serverPath)) throw httpError(404, 'Server not found');
+    await fs.ensureDir(path.dirname(backupPath));
+    if (live) {
+      // Pause auto-saving and flush everything, so the region files on disk are
+      // complete and nothing writes to them while they're being read.
+      serverLog(serverId, '[Backup] Flushing world data before backup...\n');
+      const saved = waitForConsole(serverId, /Saved the (?:game|world)/i, 30000);
+      sendCommand(proc, 'save-off');
+      sendCommand(proc, 'save-all flush');
+      await saved;
     }
-
     await new Promise((resolve, reject) => {
-      const output = fs.createWriteStream(backupPath);
-      const archive = archiver('zip', { zlib: { level: 6 } });
+      const output = fs.createWriteStream(partPath);
+      const archive = archiver('zip', { zlib: { level } });
+      const fail = (err) => { archive.abort(); output.destroy(); reject(err); };
       output.on('close', resolve);
-      archive.on('error', reject);
-      // Same as the manual backup: session.lock is a JVM FileLock that can't be
-      // read while the server is running, so archiver throws EBUSY/EPERM and the
-      // whole zip fails. Skip it (regenerated automatically on next start).
-      archive.on('warning', (err) => { if (err.code !== 'ENOENT') reject(err); });
+      output.on('error', fail); // disk full — unhandled, this ended the backend
+      archive.on('error', fail);
+      archive.on('warning', (err) => { if (err.code !== 'ENOENT') fail(err); });
       archive.pipe(output);
-      archive.glob('**', {
-        cwd: serverPath,
-        dot: true,
-        ignore: ['session.lock', '**/session.lock'],
-      });
+      // session.lock is a Java FileLock: nothing else can read it while the
+      // server runs, and it's recreated on the next start.
+      archive.glob('**', { cwd: serverPath, dot: true, ignore: ['session.lock', '**/session.lock', '.minedash-update-cache/**'] });
       archive.finalize();
     });
+    await fs.move(partPath, backupPath);
+  } catch (err) {
+    await fs.remove(partPath).catch(() => {});
+    throw err;
+  } finally {
+    if (live) sendCommand(proc, 'save-on');
+    backupsRunning.delete(serverId);
+  }
+}
 
-    if (isRunning) mcProcess.stdin.write('save-on\n');
-    io.emit(`console_${serverId}`, `[Backup] Auto-backup created: ${backupName}\n`);
+async function createAutoBackup(serverId) {
+  const backupName = `auto-backup-${Date.now()}.zip`;
+  try {
+    await createBackup(serverId, backupName, 6);
+    serverLog(serverId, `[Backup] Auto-backup created: ${backupName}\n`);
 
     // Enforce retention — delete oldest backups beyond keepLastNBackups
     const servers = await getServers();
     const config = servers.find(s => s.id === serverId);
     if (config && config.keepLastNBackups > 0) {
+      const dir = path.join(BACKUPS_DIR, serverId);
       const pinned = new Set(config.pinnedBackups || []);
-      const files = await fs.readdir(serverBackupsDir);
+      const files = await fs.readdir(dir);
       const sorted = files
         .filter(f => f.endsWith('.zip') && !pinned.has(f))
-        .map(f => ({ name: f, mtime: fs.statSync(path.join(serverBackupsDir, f)).mtime }))
+        .map(f => ({ name: f, mtime: fs.statSync(path.join(dir, f)).mtime }))
         .sort((a, b) => b.mtime - a.mtime); // newest first
       for (const old of sorted.slice(config.keepLastNBackups)) {
-        await fs.remove(path.join(serverBackupsDir, old.name));
+        await fs.remove(path.join(dir, old.name));
         console.log(`[MineDash Backup] Pruned old backup: ${old.name}`);
       }
     }
   } catch (err) {
-    if (isRunning) { try { mcProcess.stdin.write('save-on\n'); } catch (_) {} }
-    await fs.remove(backupPath).catch(() => {});
     console.error(`[MineDash Backup] Auto-backup failed for ${serverId}:`, err.message);
+    serverLog(serverId, `[Backup] Auto-backup failed: ${err.message}\n`);
   }
 }
 
-function startAutoBackupInterval(serverId, config) {
-  stopAutoBackupInterval(serverId); // clear any existing interval
-  if (!config.autoBackup || !config.backupIntervalHours) return;
+// When the last automatic backup finished (ms), or 0.
+async function lastAutoBackupAt(serverId) {
+  try {
+    const names = await fs.readdir(path.join(BACKUPS_DIR, serverId));
+    return Math.max(0, ...names.map(n => Number(/^auto-backup-(\d+)\.zip$/.exec(n)?.[1]) || 0));
+  } catch (_) { return 0; }
+}
 
-  const ms = Number(config.backupIntervalHours) * 60 * 60 * 1000;
-  autoBackupIntervals[serverId] = setInterval(() => {
-    createAutoBackup(serverId).catch(err =>
-      console.error('[MineDash Backup] Interval error:', err.message)
-    );
-  }, ms);
+// Runs while the server does (startProcess starts it, the exit handler stops
+// it). The first run is timed from the last automatic backup, not from now: a
+// server restarted every day would otherwise never reach a 24-hour interval.
+function startAutoBackupInterval(serverId, config) {
+  stopAutoBackupInterval(serverId); // clear any existing timer
+  const every = Number(config.backupIntervalHours) * 60 * 60 * 1000;
+  if (!config.autoBackup || !(every > 0)) return;
+  const handle = { timer: null };
+  autoBackupIntervals[serverId] = handle;
+  const schedule = (delay) => {
+    handle.timer = setTimeout(async () => {
+      await createAutoBackup(serverId);
+      if (autoBackupIntervals[serverId] === handle) schedule(every);
+    }, Math.min(delay, 2 ** 31 - 1));
+  };
+  lastAutoBackupAt(serverId).then((last) => {
+    if (autoBackupIntervals[serverId] !== handle) return;
+    const due = last ? last + every - Date.now() : Math.min(every, 60 * 60 * 1000);
+    schedule(Math.min(every, Math.max(due, 5 * 60 * 1000)));
+  });
   console.log(`[MineDash Backup] Auto-backup active for ${serverId}: every ${config.backupIntervalHours}h, keep last ${config.keepLastNBackups || '∞'}`);
 }
 
 function stopAutoBackupInterval(serverId) {
-  if (autoBackupIntervals[serverId]) {
-    clearInterval(autoBackupIntervals[serverId]);
-    delete autoBackupIntervals[serverId];
-  }
+  clearTimeout(autoBackupIntervals[serverId]?.timer);
+  delete autoBackupIntervals[serverId];
 }
 
 
@@ -752,141 +812,66 @@ async function getServerPort(serverId) {
 }
 
 
-// Get all descendant PIDs of a given parent (recursive tree walk)
-function getAllDescendantPids(parentPid) {
-  return new Promise((resolve) => {
-    if (process.platform !== 'win32') {
-      exec(`pgrep -P ${parentPid}`, (err, stdout) => {
-        if (!err && stdout.trim()) {
-          const childPids = stdout.trim().split('\n').map(p => parseInt(p.trim())).filter(p => !isNaN(p));
-          // Recurse for each child
-          Promise.all(childPids.map(pid => getAllDescendantPids(pid)))
-            .then(grandchildren => {
-              resolve([...childPids, ...grandchildren.flat()]);
-            });
-        } else {
-          resolve([]);
-        }
-      });
-      return;
-    }
-
-    // Windows: Get direct children via PowerShell
-    const psCmd = `powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.ParentProcessId -eq ${parentPid} } | Select-Object ProcessId, Name, WorkingSetSize | ConvertTo-Json"`;
-    exec(psCmd, (err, stdout) => {
-      if (err || !stdout.trim()) { resolve([]); return; }
-      try {
-        const parsed = JSON.parse(stdout.trim());
-        const children = Array.isArray(parsed) ? parsed : (parsed ? [parsed] : []);
-        const childPids = children.map(c => ({
-          pid: c.ProcessId,
-          name: (c.Name || '').toLowerCase(),
-          memBytes: c.WorkingSetSize || 0
-        }));
-
-        // Recurse into children
-        Promise.all(childPids.map(c => getAllDescendantPids(c.pid)))
-          .then(grandchildren => {
-            const allDescendants = [...childPids, ...grandchildren.flat()];
-            resolve(allDescendants);
-          });
-      } catch (e) {
-        resolve([]);
-      }
-    });
-  });
-}
-
-// Find the heaviest java.exe descendant of a process
-function findHeaviestJavaDescendant(parentPid) {
-  return new Promise(async (resolve) => {
-    const descendants = await getAllDescendantPids(parentPid);
-    console.log(`[MineDash PID] All descendants of PID ${parentPid}:`, 
-      descendants.map(d => typeof d === 'object' ? `${d.name}(${d.pid}, ${Math.round((d.memBytes||0)/1024/1024)}MB)` : d).join(', ') || 'none');
-
-    // Filter for java processes and pick the one with most memory
-    const javaProcs = descendants.filter(d => 
-      typeof d === 'object' && d.name && (d.name.includes('java') || d.name.includes('javaw'))
-    );
-
-    if (javaProcs.length === 0) {
-      resolve(null);
-      return;
-    }
-
-    // Sort by memory descending, pick the heaviest
-    javaProcs.sort((a, b) => (b.memBytes || 0) - (a.memBytes || 0));
-    const best = javaProcs[0];
-    console.log(`[MineDash PID] Heaviest Java descendant: ${best.name} PID=${best.pid} (${Math.round((best.memBytes||0)/1024/1024)} MB)`);
-    resolve(best.pid);
-  });
-}
-
-// Fallback: Find java.exe processes whose command line references this server's directory
-function findJavaByServerDir(serverPath) {
-  return new Promise((resolve) => {
-    if (process.platform !== 'win32') {
-      resolve(null);
-      return;
-    }
-    const serverDirName = path.basename(serverPath);
-    const psCmd = `powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \\"Name='java.exe'\\" | Select-Object ProcessId, CommandLine, WorkingSetSize | ConvertTo-Json"`;
-    exec(psCmd, (err, stdout) => {
-      if (err || !stdout.trim()) { resolve(null); return; }
-      try {
-        const parsed = JSON.parse(stdout.trim());
-        const procs = Array.isArray(parsed) ? parsed : (parsed ? [parsed] : []);
-        // Find the java process whose command line contains our server directory name
-        const matching = procs.filter(p => (p.CommandLine || '').includes(serverDirName));
-        if (matching.length > 0) {
-          // Pick the heaviest match
-          matching.sort((a, b) => (b.WorkingSetSize || 0) - (a.WorkingSetSize || 0));
-          console.log(`[MineDash PID] Found Java by server dir '${serverDirName}': PID=${matching[0].ProcessId} (${Math.round((matching[0].WorkingSetSize||0)/1024/1024)} MB)`);
-          resolve(matching[0].ProcessId);
-          return;
-        }
-      } catch (e) { /* ignore */ }
-      resolve(null);
-    });
-  });
-}
-
-// Periodically discover Java PIDs for running servers
-function discoverJavaPid(id, parentPid, serverPath) {
+// Look for the server's real JVM until it's up (run.bat → cmd.exe → java.exe).
+// What it finds is also written to disk: if MineDash itself dies, a JVM started
+// through run.bat outlives it, and the next start has to know about it.
+function discoverJavaPid(id, proc) {
   let attempts = 0;
-  const maxAttempts = 30; // Try for 60 seconds
-  console.log(`[MineDash PID] Starting Java PID discovery for server ${id} (parent PID: ${parentPid})`);
-
   const tryDiscover = async () => {
-    attempts++;
-    if (serverJavaPids[id] || attempts > maxAttempts || !activeProcesses[id]) {
-      if (!serverJavaPids[id] && attempts > maxAttempts) {
-        console.log(`[MineDash PID] Gave up finding Java PID for server ${id} after ${maxAttempts} attempts`);
-      }
-      clearInterval(intervalHandle);
+    if (activeProcesses[id] !== proc || ++attempts > 30) return;
+    const pid = await processTree.findJvm(proc.pid);
+    // The server may have stopped (or been started again) while we looked.
+    if (activeProcesses[id] !== proc) return;
+    if (pid) {
+      serverJavaPids[id] = pid;
+      console.log(`[MineDash PID] JVM for ${id}: ${pid}`);
+      rememberJvm(id, pid);
       return;
     }
-
-    // Method 1: Walk the process tree from parent, find the heaviest java descendant
-    let javaPid = await findHeaviestJavaDescendant(parentPid);
-
-    // Method 2: If tree walk failed, search by server directory in command lines
-    if (!javaPid && serverPath) {
-      javaPid = await findJavaByServerDir(serverPath);
-    }
-
-    if (javaPid) {
-      serverJavaPids[id] = javaPid;
-      console.log(`[MineDash PID] ✓ Resolved Java PID ${javaPid} for server ${id} (attempt ${attempts})`);
-      clearInterval(intervalHandle);
-    } else {
-      console.log(`[MineDash PID] Attempt ${attempts}/${maxAttempts}: No Java PID found yet for ${id}`);
-    }
+    setTimeout(tryDiscover, 2000);
   };
-
-  // First attempt immediately
   setTimeout(tryDiscover, 1000);
-  const intervalHandle = setInterval(tryDiscover, 3000);
+}
+
+// JVMs we started, by server: { [id]: { pid, started } }. `started` is the
+// process's creation time — a PID alone could since belong to anything.
+const RUNNING_FILE = path.join(DATA_DIR, 'running-servers.json');
+const runningFileQueue = createQueue();
+const readRunning = () => readJson(RUNNING_FILE, { fallback: () => ({}), valid: d => d && typeof d === 'object' });
+
+const creationTime = (pid) => new Promise((resolve) => {
+  if (process.platform !== 'win32') return resolve(null);
+  exec(`powershell -NoProfile -NonInteractive -Command "$p = Get-Process -Id ${Number(pid)} -ErrorAction SilentlyContinue; if ($p -and $p.ProcessName -like 'java*') { $p.StartTime.ToFileTimeUtc() }"`,
+    { windowsHide: true, timeout: 15000 }, (_err, out) => resolve(String(out || '').trim() || null));
+});
+
+function rememberJvm(id, pid) {
+  runningFileQueue(async () => {
+    const started = await creationTime(pid);
+    if (!started || serverJavaPids[id] !== pid) return;
+    await writeJsonAtomic(RUNNING_FILE, { ...(await readRunning()), [id]: { pid, started } });
+  }).catch(() => {});
+}
+
+function forgetJvm(id) {
+  return runningFileQueue(async () => {
+    const all = await readRunning();
+    if (!all[id]) return;
+    delete all[id];
+    await writeJsonAtomic(RUNNING_FILE, all);
+  }).catch(() => {});
+}
+
+// End a JVM left over from a MineDash that crashed or was killed. It still
+// holds the world and the port, and its console is gone, so it can't be asked
+// to stop. Returns true if there was one.
+async function closeLeftoverJvm(id) {
+  const rec = (await readRunning().catch(() => ({})))[id];
+  if (!rec) return false;
+  const same = processTree.isAlive(rec.pid) && (await creationTime(rec.pid)) === rec.started;
+  if (same) await processTree.killTree(rec.pid);
+  await forgetJvm(id);
+  return same;
 }
 
 // Debug endpoint to inspect PID state
@@ -903,280 +888,188 @@ app.get('/api/debug/pids', (req, res) => {
   res.json(info);
 });
 
-// Helper to read servers
+// ─── servers.json ─────────────────────────────────────────────────────────────
+// Read with getServers(); change with updateServers(), never by reading, waiting
+// and saving — a clone or a map install takes minutes, and saving the list it
+// read at the start erased every server created meanwhile.
+let storageFrozen = false; // the data folder has moved (or is moving) elsewhere
+
 async function getServers() {
-  try {
-    const data = await fs.readFile(SERVERS_FILE, 'utf8');
-    const servers = JSON.parse(data);
-    // Older builds turned NeoForge 26.x into a nonexistent "1.26.x" — repair
-    // it on read (persisted by the next saveServers).
-    if (Array.isArray(servers)) {
-      for (const s of servers) if (s && s.version) s.version = mcv.normalizeMcVersion(s.version);
-    }
-    return servers;
-  } catch (error) {
-    if (error.code === 'ENOENT') {
-      await fs.writeFile(SERVERS_FILE, JSON.stringify([]));
-      return [];
-    }
-    throw error;
-  }
+  if (storageFrozen && !await fs.pathExists(SERVERS_FILE)) return [];
+  const servers = await readJson(SERVERS_FILE, { fallback: () => [], valid: Array.isArray });
+  // Older builds turned NeoForge 26.x into a nonexistent "1.26.x" — repair
+  // it on read (persisted by the next save).
+  for (const s of servers) if (s && s.version) s.version = mcv.normalizeMcVersion(s.version);
+  return servers;
 }
 
-async function saveServers(servers) {
-  await fs.writeFile(SERVERS_FILE, JSON.stringify(servers, null, 2));
+const serversQueue = createQueue();
+// Run `change(servers)` on the current list and save it. Whatever `change`
+// returns is returned; throw (e.g. httpError) to leave the file untouched.
+function updateServers(change) {
+  return serversQueue(async () => {
+    if (storageFrozen) throw httpError(409, "MineDash's data folder was moved. Restart MineDash first.");
+    const servers = await getServers();
+    const result = await change(servers);
+    await writeJsonAtomic(SERVERS_FILE, servers);
+    return result;
+  });
+}
+
+// Change one server's config: 404s if it's gone, tells every window, returns it.
+async function updateServer(id, change) {
+  const cfg = await updateServers(async (servers) => {
+    const s = servers.find(x => x.id === id);
+    if (!s) throw httpError(404, 'Server not found');
+    await change(s, servers);
+    return s;
+  });
+  io.emit('server_updated', { ...cfg, status: activeProcesses[id] ? 'online' : 'offline' });
+  return cfg;
 }
 
 // Download official Mojang vanilla server JAR
-async function downloadVanilla(version, destPath) {
-  try {
-    console.log(`Downloading Vanilla ${version} from Mojang...`);
-    const manifestRes = await axios.get('https://launchermeta.mojang.com/mc/game/version_manifest.json');
-    const entry = manifestRes.data.versions.find(v => v.id === version);
-    if (!entry) {
-      console.error(`Vanilla version ${version} not found in Mojang manifest`);
-      return false;
-    }
-    const verRes = await axios.get(entry.url);
-    const serverUrl = verRes.data.downloads?.server?.url;
-    if (!serverUrl) {
-      console.error(`No server download available for vanilla ${version}`);
-      return false;
-    }
-    const response = await axios({ url: serverUrl, method: 'GET', responseType: 'stream' });
-    const writer = fs.createWriteStream(destPath);
-    response.data.pipe(writer);
-    return new Promise((resolve, reject) => {
-      writer.on('finish', () => resolve(true));
-      writer.on('error', reject);
-    });
-  } catch (err) {
-    console.error(`Failed to download Vanilla ${version}:`, err.message);
-    return false;
-  }
+async function downloadVanilla(version, destPath, onProgress) {
+  const manifest = await axios.get('https://piston-meta.mojang.com/mc/game/version_manifest_v2.json', { timeout: 20000 });
+  const entry = manifest.data.versions.find(v => v.id === version);
+  if (!entry) throw new Error(`Minecraft ${version} isn't in Mojang's version list`);
+  const ver = await axios.get(entry.url, { timeout: 20000 });
+  const jar = ver.data.downloads?.server;
+  if (!jar?.url) throw new Error(`Mojang doesn't publish a server for Minecraft ${version}`);
+  await downloadFile(jar.url, destPath, { sha1: jar.sha1, onProgress });
 }
 
-// Download Paper Jar helper
-async function downloadPaper(version, destPath) {
-  try {
-    console.log(`Downloading Paper for version ${version}...`);
-    const buildsRes = await axios.get(`https://api.papermc.io/v2/projects/paper/versions/${version}`);
-    const latestBuild = buildsRes.data.builds[buildsRes.data.builds.length - 1];
-    const jarName = `paper-${version}-${latestBuild}.jar`;
-    const downloadUrl = `https://api.papermc.io/v2/projects/paper/versions/${version}/builds/${latestBuild}/downloads/${jarName}`;
-    
-    const response = await axios({
-      url: downloadUrl,
-      method: 'GET',
-      responseType: 'stream'
-    });
-    
-    const writer = fs.createWriteStream(destPath);
-    response.data.pipe(writer);
-    
-    return new Promise((resolve, reject) => {
-      writer.on('finish', () => resolve(true));
-      writer.on('error', reject);
-    });
-  } catch (error) {
-    console.error(`Failed to download Paper ${version}:`, error.message);
-    return false; // Fallback to dummy
-  }
+// An onProgress that prints a line to the server console every 10%.
+function progressLines(appendLog, what) {
+  let last = 0;
+  return (done, total) => {
+    const pct = total ? Math.floor((done / total) * 10) * 10 : 0;
+    if (pct <= last) return;
+    last = pct;
+    appendLog(`[MineDash] Downloading ${what}: ${pct}% of ${(total / 1048576).toFixed(0)} MB\n`);
+  };
 }
+
+// Run a loader's installer jar in the server folder. `job` is the install's
+// placeholder process, so stopping the server also stops the installer.
+function runServerInstaller(id, jar, serverPath, appendLog, job) {
+  return new Promise((resolve, reject) => {
+    if (job.cancelled) return reject(new Error('cancelled'));
+    const proc = spawn(javaForServer(id), ['-jar', jar, '--installServer'], { cwd: serverPath, env: spawnEnvForServer(id), windowsHide: true });
+    allChildProcesses.add(proc);
+    job.child = proc;
+    proc.stdout.on('data', d => appendLog(d.toString()));
+    proc.stderr.on('data', d => appendLog(d.toString()));
+    // Without this, a missing/blocked java.exe took the whole backend down.
+    proc.on('error', (err) => { allChildProcesses.delete(proc); reject(err); });
+    proc.on('exit', (code) => {
+      allChildProcesses.delete(proc);
+      job.child = null;
+      if (code === 0) resolve();
+      else reject(new Error(`installer exited with code ${code}`));
+    });
+  });
+}
+
+// Forge/NeoForge's run.bat ends in `pause`, which would keep cmd.exe (and so
+// "the server") alive after the JVM exits.
+function removeBatPause(serverPath) {
+  const p = path.join(serverPath, 'run.bat');
+  if (!fs.existsSync(p)) return;
+  fs.writeFileSync(p, fs.readFileSync(p, 'utf8').replace(/^\s*pause\s*$/gim, ''));
+}
+
+// Can this server be started as it is on disk?
+function hasServerFiles(serverPath) {
+  const script = process.platform === 'win32' ? 'run.bat' : 'run.sh';
+  return ['server.jar', script].some(f => fs.existsSync(path.join(serverPath, f)));
+}
+
+// What a server needs on disk before its first start, by type. Each throws on
+// failure. Also runs when server.jar has gone missing.
+const SERVER_INSTALLERS = {
+  vanilla: async ({ cfg, serverPath, appendLog }) => {
+    appendLog(`[MineDash] Downloading Minecraft ${cfg.version} server...\n`);
+    await downloadVanilla(cfg.version, path.join(serverPath, 'server.jar'), progressLines(appendLog, `Minecraft ${cfg.version}`));
+  },
+  paper: async ({ cfg, serverPath, appendLog }) => {
+    appendLog(`[MineDash] Downloading Paper ${cfg.version}...\n`);
+    await paper.downloadPaper(cfg.version, path.join(serverPath, 'server.jar'), progressLines(appendLog, `Paper ${cfg.version}`));
+  },
+  fabric: ({ cfg, serverPath, appendLog }) => installFabric(cfg.version, serverPath, appendLog),
+  forge: ({ id, cfg, serverPath, appendLog, job }) => installForge(id, cfg, serverPath, appendLog, job),
+  neoforge: ({ id, cfg, serverPath, appendLog, job }) => installNeoForge(id, cfg, serverPath, appendLog, job),
+};
 
 // Fabric Installer
-async function installFabric(id, version, serverPath, appendLog) {
-  try {
-    appendLog(`[MineDash] Fetching latest Fabric installer for ${version}...\n`);
-    const loaderRes = await axios.get(`https://meta.fabricmc.net/v2/versions/loader/${version}`);
-    if (!loaderRes.data || loaderRes.data.length === 0) {
-      appendLog(`[MineDash] Error: No Fabric version found for ${version}\n`);
-      return false;
-    }
-    const loaderVersion = loaderRes.data[0].loader.version;
-    const installerVersion = '1.0.1'; // Can be fetched dynamically, but 1.0.1 is standard fallback if latest endpoint fails. Actually let's fetch latest installer.
-    const instRes = await axios.get('https://meta.fabricmc.net/v2/versions/installer');
-    const latestInst = instRes.data[0].version;
-
-    const downloadUrl = `https://meta.fabricmc.net/v2/versions/loader/${version}/${loaderVersion}/${latestInst}/server/jar`;
-    appendLog(`[MineDash] Downloading Fabric Server JAR...\n`);
-    
-    const response = await axios({ url: downloadUrl, method: 'GET', responseType: 'stream' });
-    const destPath = path.join(serverPath, 'server.jar');
-    const writer = fs.createWriteStream(destPath);
-    response.data.pipe(writer);
-    
-    await new Promise((resolve, reject) => {
-      writer.on('finish', resolve);
-      writer.on('error', reject);
-    });
-    
-    appendLog(`[MineDash] Fabric installed successfully!\n`);
-    return true;
-  } catch (err) {
-    appendLog(`[MineDash] Fabric installation failed: ${err.message}\n`);
-    return false;
-  }
+async function installFabric(version, serverPath, appendLog) {
+  appendLog(`[MineDash] Fetching latest Fabric installer for ${version}...\n`);
+  const [loaders, installers] = await Promise.all([
+    axios.get(`https://meta.fabricmc.net/v2/versions/loader/${version}`, { timeout: 20000 }),
+    axios.get('https://meta.fabricmc.net/v2/versions/installer', { timeout: 20000 }),
+  ]);
+  const loader = (loaders.data || []).find(l => l.loader?.stable) || loaders.data?.[0];
+  if (!loader) throw new Error(`Fabric doesn't support Minecraft ${version}`);
+  const installer = installers.data.find(i => i.stable) || installers.data[0];
+  appendLog(`[MineDash] Downloading Fabric ${loader.loader.version}...\n`);
+  await downloadFile(
+    `https://meta.fabricmc.net/v2/versions/loader/${version}/${loader.loader.version}/${installer.version}/server/jar`,
+    path.join(serverPath, 'server.jar'),
+  );
 }
 
 // Forge Installer
-async function installForge(id, serverConfig, serverPath, appendLog) {
-  try {
-    appendLog(`[MineDash] Fetching latest Forge installer for ${serverConfig.version}...\n`);
+async function installForge(id, serverConfig, serverPath, appendLog, job) {
+  const mcVersion = serverConfig.version;
+  appendLog(`[MineDash] Fetching latest Forge installer for ${mcVersion}...\n`);
+  const promoRes = await axios.get('https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json', { timeout: 20000 });
+  const promos = promoRes.data.promos || {};
+  const forgeVersion = promos[`${mcVersion}-recommended`] || promos[`${mcVersion}-latest`];
+  if (!forgeVersion) throw new Error(`Forge doesn't support Minecraft ${mcVersion}`);
 
-    const promoRes = await axios.get('https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json');
-    const promos = promoRes.data.promos || {};
+  const fullVersion = `${mcVersion}-${forgeVersion}`;
+  appendLog(`[MineDash] Downloading Forge Installer ${fullVersion}...\n`);
+  await downloadFile(
+    `https://maven.minecraftforge.net/net/minecraftforge/forge/${fullVersion}/forge-${fullVersion}-installer.jar`,
+    path.join(serverPath, 'forge-installer.jar'),
+  );
+  appendLog(`[MineDash] Running Forge Installer... This may take a moment.\n`);
+  await runServerInstaller(id, 'forge-installer.jar', serverPath, appendLog, job);
 
-    const mcVersion = serverConfig.version;
-    const forgeVersion = promos[`${mcVersion}-recommended`] || promos[`${mcVersion}-latest`];
+  // Newer Forge (1.17+) creates user_jvm_args.txt — apply RAM settings
+  applyServerRamToJvmArgs(serverPath, serverConfig.minRam, serverConfig.maxRam);
+  removeBatPause(serverPath);
 
-    if (!forgeVersion) {
-      appendLog(`[MineDash] Error: No Forge version found for Minecraft ${mcVersion}\n`);
-      return false;
+  // Older Forge (pre-1.17) produces a forge jar directly — rename to server.jar
+  if (!fs.existsSync(path.join(serverPath, 'run.bat')) && !fs.existsSync(path.join(serverPath, 'run.sh'))) {
+    const forgeJar = fs.readdirSync(serverPath).find(f => f.startsWith('forge-') && f.endsWith('.jar') && !f.includes('installer'));
+    if (forgeJar) {
+      appendLog(`[MineDash] Renaming ${forgeJar} to server.jar...\n`);
+      fs.renameSync(path.join(serverPath, forgeJar), path.join(serverPath, 'server.jar'));
     }
-
-    const fullVersion = `${mcVersion}-${forgeVersion}`;
-    const downloadUrl = `https://maven.minecraftforge.net/net/minecraftforge/forge/${fullVersion}/forge-${fullVersion}-installer.jar`;
-
-    appendLog(`[MineDash] Downloading Forge Installer ${fullVersion}...\n`);
-
-    const installerPath = path.join(serverPath, 'forge-installer.jar');
-    const response = await axios({ url: downloadUrl, method: 'GET', responseType: 'stream' });
-    const writer = fs.createWriteStream(installerPath);
-    response.data.pipe(writer);
-
-    await new Promise((resolve, reject) => {
-      writer.on('finish', resolve);
-      writer.on('error', reject);
-    });
-
-    appendLog(`[MineDash] Running Forge Installer... This may take a moment.\n`);
-
-    await new Promise((resolve, reject) => {
-      const instProc = spawn(javaForServer(id), ['-jar', 'forge-installer.jar', '--installServer'], { cwd: serverPath, env: spawnEnvForServer(id), windowsHide: true });
-      allChildProcesses.add(instProc);
-      instProc.on('exit', () => allChildProcesses.delete(instProc));
-      instProc.stdout.on('data', d => appendLog(d.toString()));
-      instProc.stderr.on('data', d => appendLog(d.toString()));
-      instProc.on('exit', code => {
-        if (code === 0) resolve();
-        else reject(new Error(`Forge installer exited with code ${code}`));
-      });
-    });
-
-    // Newer Forge (1.17+) creates user_jvm_args.txt — apply RAM settings
-    const argsPath = path.join(serverPath, 'user_jvm_args.txt');
-    if (fs.existsSync(argsPath)) {
-      appendLog(`[MineDash] Applying RAM settings to user_jvm_args.txt...\n`);
-      const argsContent = fs.readFileSync(argsPath, 'utf8');
-      fs.writeFileSync(argsPath, argsContent + `\n-Xms${serverConfig.minRam}\n-Xmx${serverConfig.maxRam}\n`);
-    }
-
-    // Remove pause from run.bat so the process closes cleanly
-    const runBatPath = path.join(serverPath, 'run.bat');
-    if (fs.existsSync(runBatPath)) {
-      let batContent = fs.readFileSync(runBatPath, 'utf8');
-      batContent = batContent.replace(/^pause\s*$/gm, '');
-      fs.writeFileSync(runBatPath, batContent);
-    }
-
-    // Older Forge (pre-1.17) produces a forge jar directly — rename to server.jar
-    const runShPath = path.join(serverPath, 'run.sh');
-    if (!fs.existsSync(runBatPath) && !fs.existsSync(runShPath)) {
-      const files = fs.readdirSync(serverPath);
-      const forgeJar = files.find(f => f.startsWith('forge-') && f.endsWith('.jar') && !f.includes('installer'));
-      if (forgeJar) {
-        appendLog(`[MineDash] Renaming ${forgeJar} to server.jar...\n`);
-        fs.renameSync(path.join(serverPath, forgeJar), path.join(serverPath, 'server.jar'));
-      }
-    }
-
-    appendLog(`[MineDash] Forge installed successfully!\n`);
-    return true;
-  } catch (err) {
-    appendLog(`[MineDash] Forge installation failed: ${err.message}\n`);
-    return false;
   }
 }
 
 // NeoForge Installer
-async function installNeoForge(id, serverConfig, serverPath, appendLog) {
-  try {
-    appendLog(`[MineDash] Fetching latest NeoForge installer for ${serverConfig.version}...\n`);
-    const metaRes = await axios.get('https://maven.neoforged.net/api/maven/details/releases/net/neoforged/neoforge', { family: 4, timeout: 60000 });
-    
-    // MC 1.21.1 -> prefix "21.1.", MC 26.3 -> "26.3.0.", MC 26.1.1 -> "26.1.1."
-    const nfPrefix = mcv.mcToNeoforgePrefix(serverConfig.version);
-    if (!nfPrefix) {
-      appendLog(`[MineDash] Error: NeoForge doesn't support Minecraft ${serverConfig.version}\n`);
-      return false;
-    }
+async function installNeoForge(id, serverConfig, serverPath, appendLog, job) {
+  appendLog(`[MineDash] Fetching latest NeoForge installer for ${serverConfig.version}...\n`);
+  // MC 1.21.1 -> prefix "21.1.", MC 26.3 -> "26.3.0.", MC 26.1.1 -> "26.1.1."
+  const nfPrefix = mcv.mcToNeoforgePrefix(serverConfig.version);
+  if (!nfPrefix) throw new Error(`NeoForge doesn't support Minecraft ${serverConfig.version}`);
+  const metaRes = await axios.get('https://maven.neoforged.net/api/maven/details/releases/net/neoforged/neoforge', { family: 4, timeout: 60000 });
+  const targetVersion = mcv.newestNeoforgeBuild(
+    (metaRes.data.files || []).filter(f => f.type === 'DIRECTORY').map(f => f.name), nfPrefix);
+  if (!targetVersion) throw new Error(`No NeoForge build for Minecraft ${serverConfig.version}`);
 
-    let targetVersion = null;
-    const files = metaRes.data.files || [];
-    // Sort reverse to get latest
-    for (let i = files.length - 1; i >= 0; i--) {
-      if (files[i].type === 'DIRECTORY' && files[i].name.startsWith(nfPrefix)) {
-        targetVersion = files[i].name;
-        break;
-      }
-    }
-    
-    if (!targetVersion) {
-      appendLog(`[MineDash] Error: No NeoForge version found for ${serverConfig.version}\n`);
-      return false;
-    }
-
-    appendLog(`[MineDash] Downloading NeoForge Installer ${targetVersion}...\n`);
-    const downloadUrl = `https://maven.neoforged.net/releases/net/neoforged/neoforge/${targetVersion}/neoforge-${targetVersion}-installer.jar`;
-    
-    const installerPath = path.join(serverPath, 'neoforge-installer.jar');
-    const response = await axios({ url: downloadUrl, method: 'GET', responseType: 'stream', family: 4 });
-    const writer = fs.createWriteStream(installerPath);
-    response.data.pipe(writer);
-    
-    await new Promise((resolve, reject) => {
-      writer.on('finish', resolve);
-      writer.on('error', reject);
-    });
-
-    appendLog(`[MineDash] Running NeoForge Installer... This may take a moment.\n`);
-    
-    await new Promise((resolve, reject) => {
-      const instProc = spawn(javaForServer(id), ['-jar', 'neoforge-installer.jar', '--installServer'], { cwd: serverPath, env: spawnEnvForServer(id), windowsHide: true });
-      allChildProcesses.add(instProc);
-      instProc.on('exit', () => allChildProcesses.delete(instProc));
-      instProc.stdout.on('data', d => appendLog(d.toString()));
-      instProc.stderr.on('data', d => appendLog(d.toString()));
-      instProc.on('exit', code => {
-        if (code === 0) resolve();
-        else reject(new Error(`Installer exited with code ${code}`));
-      });
-    });
-
-    appendLog(`[MineDash] Applying user RAM settings to user_jvm_args.txt...\n`);
-    const argsPath = path.join(serverPath, 'user_jvm_args.txt');
-    if (fs.existsSync(argsPath)) {
-      const argsContent = fs.readFileSync(argsPath, 'utf8');
-      const newContent = argsContent 
-        + `\n-Xms${serverConfig.minRam}\n-Xmx${serverConfig.maxRam}\n`;
-      fs.writeFileSync(argsPath, newContent);
-    }
-
-    // Remove pause from run.bat so it closes correctly
-    const runBatPath = path.join(serverPath, 'run.bat');
-    if (fs.existsSync(runBatPath)) {
-      let batContent = fs.readFileSync(runBatPath, 'utf8');
-      batContent = batContent.replace(/^pause\s*$/gm, '');
-      fs.writeFileSync(runBatPath, batContent);
-    }
-
-    appendLog(`[MineDash] NeoForge installed successfully!\n`);
-    return true;
-  } catch (err) {
-    appendLog(`[MineDash] NeoForge installation failed: ${err.message}\n`);
-    return false;
-  }
+  appendLog(`[MineDash] Downloading NeoForge Installer ${targetVersion}...\n`);
+  await downloadFile(
+    `https://maven.neoforged.net/releases/net/neoforged/neoforge/${targetVersion}/neoforge-${targetVersion}-installer.jar`,
+    path.join(serverPath, 'neoforge-installer.jar'),
+  );
+  appendLog(`[MineDash] Running NeoForge Installer... This may take a moment.\n`);
+  await runServerInstaller(id, 'neoforge-installer.jar', serverPath, appendLog, job);
+  applyServerRamToJvmArgs(serverPath, serverConfig.minRam, serverConfig.maxRam);
+  removeBatPause(serverPath);
 }
 
 // ======== Version API ========
@@ -1191,24 +1084,21 @@ async function fetchVersionsForType(type, opts = {}) {
   let versions = [];
   try {
     if (type === 'vanilla') {
-      const res = await axios.get('https://launchermeta.mojang.com/mc/game/version_manifest.json');
+      const res = await axios.get('https://piston-meta.mojang.com/mc/game/version_manifest_v2.json', { timeout: 20000 });
       // Manifest is already newest-first. Optionally include snapshots/old beta+alpha.
       versions = res.data.versions
         .filter(v => includeSnapshots ? true : v.type === 'release')
         .map(v => v.id);
     } else if (type === 'paper') {
-      const res = await axios.get('https://api.papermc.io/v2/projects/paper');
-      versions = (res.data.versions || [])
-        .filter(v => /^\d+\.\d+(\.\d+)?$/.test(v))
-        .reverse(); // newest first
+      versions = await paper.paperVersions();
     } else if (type === 'fabric') {
-      const res = await axios.get('https://meta.fabricmc.net/v2/versions/game');
+      const res = await axios.get('https://meta.fabricmc.net/v2/versions/game', { timeout: 20000 });
       // Stable releases only — both 1.x and the yearly 26.x numbering.
       versions = res.data
         .filter(v => v.stable && mcv.isReleaseVersion(v.version))
         .map(v => v.version);
     } else if (type === 'forge') {
-      const res = await axios.get('https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json');
+      const res = await axios.get('https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json', { timeout: 20000 });
       const promos = res.data.promos || {};
       const versionSet = new Set();
       for (const key of Object.keys(promos)) {
@@ -1274,64 +1164,61 @@ app.get('/api/servers', async (req, res) => {
   res.json(mapped);
 });
 
+const nameKey = (name) => String(name).trim().toLowerCase();
+const newServerId = (name) => name.toLowerCase().replace(/[^a-z0-9]/g, '-').slice(0, 40) + '-' + Date.now();
+function assertNameFree(servers, name, exceptId = null) {
+  if (servers.some(s => s.id !== exceptId && nameKey(s.name) === nameKey(name))) {
+    throw httpError(400, `A server named "${name}" already exists.`);
+  }
+}
+
 app.post('/api/servers', async (req, res) => {
-  const { name, version, type, minRam, maxRam, autoRestart, autoBackup, backupIntervalHours, keepLastNBackups } = req.body;
+  const { version, type, minRam, maxRam, autoRestart, autoBackup, backupIntervalHours, keepLastNBackups } = req.body || {};
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  if (!name) return res.status(400).json({ error: 'Name is required' });
+  if (!version || typeof version !== 'string') return res.status(400).json({ error: 'Pick a Minecraft version' });
+  if (!Object.hasOwn(SERVER_INSTALLERS, type)) return res.status(400).json({ error: 'Invalid server type' });
+  assertNameFree(await getServers(), name);
 
-  const existing = await getServers();
-  if (existing.some(s => s.name.toLowerCase() === name.trim().toLowerCase())) {
-    return res.status(400).json({ error: `A server named "${name}" already exists.` });
-  }
-
-  const id = name.toLowerCase().replace(/[^a-z0-9]/g, '-') + '-' + Date.now();
-  
+  const id = newServerId(name);
   const serverPath = path.join(INSTANCES_DIR, id);
-  await fs.ensureDir(serverPath);
-  await fs.ensureDir(path.join(serverPath, 'mods'));
-  await fs.ensureDir(path.join(serverPath, 'config'));
-  
-  // Auto accept EULA and disable online mode
-  await fs.writeFile(path.join(serverPath, 'eula.txt'), 'eula=true\n');
-  await fs.writeFile(
-    path.join(serverPath, 'server.properties'), 
-    'online-mode=false\nenforce-secure-profile=false\n'
-  );
+  try {
+    await fs.ensureDir(path.join(serverPath, 'mods'));
+    await fs.ensureDir(path.join(serverPath, 'config'));
 
-  if (type === 'vanilla') {
-    const ok = await downloadVanilla(version, path.join(serverPath, 'server.jar'));
-    if (!ok) {
-      await fs.remove(serverPath).catch(() => {});
-      return res.status(500).json({ error: `Failed to download vanilla ${version}. Check that the version exists and retry.` });
-    }
-  } else if (type === 'paper') {
-    // Paper uses plugins/ instead of mods/
-    await fs.ensureDir(path.join(serverPath, 'plugins'));
-    const ok = await downloadPaper(version, path.join(serverPath, 'server.jar'));
-    if (!ok) {
-      await fs.remove(serverPath).catch(() => {});
-      return res.status(500).json({ error: `Failed to download Paper ${version}. Check that the version exists and retry.` });
-    }
+    // Auto accept EULA and disable online mode
+    await fs.writeFile(path.join(serverPath, 'eula.txt'), 'eula=true\n');
+    await fs.writeFile(
+      path.join(serverPath, 'server.properties'),
+      'online-mode=false\nenforce-secure-profile=false\n'
+    );
+
+    // The server itself is installed on the first start (SERVER_INSTALLERS),
+    // with progress in the console — on a slow connection, downloading it here
+    // left the Create dialog spinning for minutes with nothing to show.
+    if (type === 'paper') await fs.ensureDir(path.join(serverPath, 'plugins'));
+
+    const newServer = {
+      id,
+      name,
+      version,
+      type,
+      minRam: minRam || '2G',
+      maxRam: maxRam || '4G',
+      autoRestart: autoRestart || false,
+      autoBackup: autoBackup || false,
+      backupIntervalHours: backupIntervalHours ? Number(backupIntervalHours) : 6,
+      // 0 means "keep all" — `|| 5` turned that choice into "keep 5".
+      keepLastNBackups: keepLastNBackups != null && keepLastNBackups !== '' ? Number(keepLastNBackups) : 5,
+      status: 'offline'
+    };
+    await updateServers((servers) => { assertNameFree(servers, name); servers.push(newServer); });
+    io.emit('server_created', newServer);
+    res.json(newServer);
+  } catch (err) {
+    await fs.remove(serverPath).catch(() => {});
+    throw err;
   }
-
-  const newServer = {
-    id,
-    name,
-    version,
-    type,
-    minRam: minRam || '2G',
-    maxRam: maxRam || '4G',
-    autoRestart: autoRestart || false,
-    autoBackup: autoBackup || false,
-    backupIntervalHours: backupIntervalHours ? Number(backupIntervalHours) : 6,
-    keepLastNBackups: keepLastNBackups ? Number(keepLastNBackups) : 5,
-    status: 'offline'
-  };
-
-  const servers = await getServers();
-  servers.push(newServer);
-  await saveServers(servers);
-
-  io.emit('server_created', newServer);
-  res.json(newServer);
 });
 
 // ─── Modpack import (.mrpack) ────────────────────────────────────────────────
@@ -1612,52 +1499,6 @@ function isUnsafeSegment(name) {
     || /[\\/\0]/.test(name);
 }
 
-async function downloadToFile(url, destPath) {
-  await fs.ensureDir(path.dirname(destPath));
-  // axios's `timeout` only bounds receiving the response *headers* — it does
-  // NOT cover the streamed body. So a connection that stalls or drips partway
-  // through a big jar (the 400 MB+ Pixelmon main mod is the usual victim) would
-  // otherwise hang the whole modpack install forever, and a mid-stream drop
-  // would silently leave the mod missing. Guard the body with an idle-stall
-  // timer: if no bytes arrive for STALL_MS we abort, which surfaces as a
-  // retryable error in downloadFromAny.
-  const STALL_MS = 60000;
-  const controller = new AbortController();
-  let stallTimer = null;
-  const armStall = () => {
-    if (stallTimer) clearTimeout(stallTimer);
-    stallTimer = setTimeout(() => controller.abort(), STALL_MS);
-  };
-  // Some CDNs (notably CurseForge mirrors used by Modrinth modpacks) reject the default
-  // axios UA. Also stream large files instead of buffering in memory.
-  const res = await axios.get(url, {
-    responseType: 'stream',
-    timeout: 60000, // header/connect timeout only — body is guarded by armStall above
-    maxRedirects: 10,
-    maxContentLength: Infinity,
-    maxBodyLength: Infinity,
-    signal: controller.signal,
-    headers: {
-      'User-Agent': 'MineDash/1.0 (+https://github.com/anthropics) modpack-importer',
-      'Accept': '*/*',
-    },
-    validateStatus: (s) => s >= 200 && s < 300,
-  });
-  try {
-    await new Promise((resolve, reject) => {
-      const w = fs.createWriteStream(destPath);
-      armStall();
-      res.data.on('data', armStall);
-      res.data.pipe(w);
-      w.on('finish', resolve);
-      w.on('error', reject);
-      res.data.on('error', reject);
-    });
-  } finally {
-    if (stallTimer) clearTimeout(stallTimer);
-  }
-}
-
 // Try downloads[0]; on failure fall through to the rest. Each URL gets a few
 // attempts before we move on — Modrinth usually lists only one CDN URL, so
 // without per-URL retries a single transient blip mid-stream (very likely on
@@ -1670,11 +1511,11 @@ async function downloadFromAny(urls, destPath) {
   for (const url of urls) {
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       try {
-        await downloadToFile(url, destPath);
+        await downloadFile(url, destPath, { headers: MODRINTH_HEADERS });
         return;
       } catch (e) {
-        const status = e.response?.status;
-        const code = status ? `HTTP ${status}` : e.code || 'ERR';
+        const status = e.status;
+        const code = status ? `HTTP ${status}` : e.code || e.message || 'ERR';
         errors.push(`${code} from ${new URL(url).host}`);
         await fs.remove(destPath).catch(() => {});
         if (status && status >= 400 && status < 500) break; // gone/forbidden — try next mirror
@@ -1721,12 +1562,9 @@ async function installModpackAsServer({ buffer, name, ramGB, sessionId = null, i
   }
 
   const finalName = (name && name.trim()) || index.name || `Modpack ${Date.now()}`;
-  const existing = await getServers();
-  if (existing.some(s => s.name.toLowerCase() === finalName.toLowerCase())) {
-    throw fail(`A server named "${finalName}" already exists.`);
-  }
+  assertNameFree(await getServers(), finalName);
 
-  const id = finalName.toLowerCase().replace(/[^a-z0-9]/g, '-') + '-' + Date.now();
+  const id = newServerId(finalName);
   const serverPath = path.join(INSTANCES_DIR, id);
   try {
     await fs.ensureDir(serverPath);
@@ -1894,9 +1732,7 @@ async function installModpackAsServer({ buffer, name, ramGB, sessionId = null, i
       status: 'offline',
     };
 
-    const servers = await getServers();
-    servers.push(newServer);
-    await saveServers(servers);
+    await updateServers((servers) => { assertNameFree(servers, finalName); servers.push(newServer); });
     io.emit('server_created', newServer);
 
     const summary = {
@@ -1993,40 +1829,31 @@ app.delete('/api/servers/from-modpack-url/:sessionId', (req, res) => {
 
 // ─── Clone an existing server ────────────────────────────────────────────────
 app.post('/api/servers/:id/clone', async (req, res) => {
+  const { id } = req.params;
+  const cleanName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  if (!cleanName) return res.status(400).json({ error: 'New name is required' });
+
+  const servers = await getServers();
+  const source = servers.find(s => s.id === id);
+  if (!source) return res.status(404).json({ error: 'Source server not found' });
+  assertNameFree(servers, cleanName);
+  // Refuse to clone a running server — JVM holds file locks on world data
+  if (serverIsRunning(id)) {
+    return res.status(409).json({ error: 'Stop the source server before cloning to avoid corrupted world data.' });
+  }
+  const newId = newServerId(cleanName);
+  const srcDir = path.join(INSTANCES_DIR, id);
+  const dstDir = path.join(INSTANCES_DIR, newId);
+  if (!await fs.pathExists(srcDir)) return res.status(404).json({ error: 'Source server files not found' });
+
+  busyServers.set(id, 'being cloned');
   try {
-    const { id } = req.params;
-    const { name } = req.body || {};
-    if (!name || !name.trim()) return res.status(400).json({ error: 'New name is required' });
-
-    const servers = await getServers();
-    const source = servers.find(s => s.id === id);
-    if (!source) return res.status(404).json({ error: 'Source server not found' });
-
-    const cleanName = name.trim();
-    if (servers.some(s => s.name.toLowerCase() === cleanName.toLowerCase())) {
-      return res.status(400).json({ error: `A server named "${cleanName}" already exists.` });
-    }
-    // Refuse to clone a running server — JVM holds file locks on world data
-    if (activeProcesses[id]) {
-      return res.status(409).json({ error: 'Stop the source server before cloning to avoid corrupted world data.' });
-    }
-
-    const newId = cleanName.toLowerCase().replace(/[^a-z0-9]/g, '-') + '-' + Date.now();
-    const srcDir = path.join(INSTANCES_DIR, id);
-    const dstDir = path.join(INSTANCES_DIR, newId);
-
-    if (!await fs.pathExists(srcDir)) return res.status(404).json({ error: 'Source server files not found' });
-
     // Copy instance dir, skipping transient/runtime files that would just bloat the clone.
-    const skip = new Set(['logs', 'crash-reports', 'session.lock']);
+    const skip = new Set(['logs', 'crash-reports', '.minedash-update-cache']);
     await fs.copy(srcDir, dstDir, {
       filter: (src) => {
         const rel = path.relative(srcDir, src);
-        if (!rel) return true;
-        const top = rel.split(path.sep)[0];
-        if (skip.has(top)) return false;
-        if (rel.endsWith('session.lock')) return false;
-        return true;
+        return !rel || (!skip.has(rel.split(path.sep)[0]) && path.basename(rel) !== 'session.lock');
       },
     });
 
@@ -2043,15 +1870,19 @@ app.post('/api/servers/:id/clone', async (req, res) => {
         id: 'task-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8),
       })),
     };
-
-    servers.push(newServer);
-    await saveServers(servers);
-
+    // Two servers can't share a map port.
+    if (source.bluemapEnabled && source.bluemapPort) {
+      newServer.bluemapPort = await pickBlueMapPort(servers, newId);
+      await writeBlueMapConfig(dstDir, source.type, newServer.bluemapPort);
+    }
+    await updateServers((list) => { assertNameFree(list, cleanName); list.push(newServer); });
     io.emit('server_created', newServer);
     res.json(newServer);
   } catch (err) {
-    console.error('[MineDash Clone] Failed:', err);
-    res.status(500).json({ error: err.message || 'Failed to clone server' });
+    await fs.remove(dstDir).catch(() => {});
+    throw err;
+  } finally {
+    busyServers.delete(id);
   }
 });
 
@@ -2201,7 +2032,6 @@ function startProcess(id, serverConfig, serverPath) {
 
   let mcProcess;
 
-  activeLogs[id] = activeLogs[id] || [];
   serverStates[id] = {
     startTime: Date.now(),
     players: []
@@ -2225,9 +2055,7 @@ function startProcess(id, serverConfig, serverPath) {
       if (fs.existsSync(modsDir)) {
         const restored = restoreRequiredStashedMods(serverPath, serverConfig.type);
         if (restored.length) {
-          const line = `[MineDash] Restored ${restored.length} required mod(s) the client-only filter had removed: ${restored.join(', ')}\n`;
-          activeLogs[id].push(line);
-          io.emit(`console_${id}`, line);
+          serverLog(id, `[MineDash] Restored ${restored.length} required mod(s) the client-only filter had removed: ${restored.join(', ')}\n`);
         }
 
         let removeClientMods = true;
@@ -2270,14 +2098,10 @@ function startProcess(id, serverConfig, serverPath) {
             }
           }
           if (keptRequired.length) {
-            const line = `[MineDash] Kept ${keptRequired.length} client-side mod(s) another mod depends on: ${keptRequired.join(', ')}\n`;
-            activeLogs[id].push(line);
-            io.emit(`console_${id}`, line);
+            serverLog(id, `[MineDash] Kept ${keptRequired.length} client-side mod(s) another mod depends on: ${keptRequired.join(', ')}\n`);
           }
           if (moved.length) {
-            const line = `[MineDash] Moved ${moved.length} client-only mod(s) out of mods/ to keep the dedicated server from crashing: ${moved.join(', ')}\n`;
-            activeLogs[id].push(line);
-            io.emit(`console_${id}`, line);
+            serverLog(id, `[MineDash] Moved ${moved.length} client-only mod(s) out of mods/ to keep the dedicated server from crashing: ${moved.join(', ')}\n`);
           }
         }
       }
@@ -2289,75 +2113,73 @@ function startProcess(id, serverConfig, serverPath) {
   // This run's output only. activeLogs[id] carries across restarts, so an old
   // crash report in it must not make a later clean stop look like a crash.
   let runLogText = '';
+  let lineRest = '';
+  const setPlayers = (update) => {
+    const state = serverStates[id];
+    if (!state) return; // output can still arrive after the server is gone
+    const next = update(state.players);
+    if (next === state.players) return;
+    state.players = next;
+    io.emit(`players_update_${id}`, next);
+  };
   const appendLog = (text) => {
-    if (!activeLogs[id]) activeLogs[id] = [];
-    activeLogs[id].push(text);
-    if (activeLogs[id].length > 500) activeLogs[id].shift();
+    serverLog(id, text);
+    consoleOutput.emit(id, text);
     runLogText += text;
     if (runLogText.length > 400000) runLogText = runLogText.slice(-300000);
-    io.emit(`console_${id}`, text);
 
-    const joinMatch = text.match(/:\s+([a-zA-Z0-9_]{3,16})\s+joined the game/);
-    if (joinMatch) {
-      const pName = joinMatch[1];
-      if (!serverStates[id].players.includes(pName)) {
-        serverStates[id].players.push(pName);
-        io.emit(`players_update_${id}`, serverStates[id].players);
-      }
-    }
-
-    const leaveMatch = text.match(/:\s+([a-zA-Z0-9_]{3,16})\s+left the game/);
-    if (leaveMatch) {
-      const pName = leaveMatch[1];
-      serverStates[id].players = serverStates[id].players.filter(p => p !== pName);
-      io.emit(`players_update_${id}`, serverStates[id].players);
+    // Whole lines only: output arrives in arbitrary chunks, so a join can be
+    // split across two of them, and one chunk can hold several joins. Anchored
+    // on the log prefix so a chat message can't fake one.
+    const lines = (lineRest + text).split('\n');
+    lineRest = lines.pop().slice(-2000);
+    for (const line of lines) {
+      const m = /\]:?\s+(?:\[[^\]]*\]:?\s+)*([.\w]{1,17})(?: \(formerly known as [^)]*\))? (joined|left) the game\s*$/.exec(line);
+      if (!m) continue;
+      const [, player, what] = m;
+      if (what === 'left') setPlayers(ps => (ps.includes(player) ? ps.filter(p => p !== player) : ps));
+      else setPlayers(ps => (ps.includes(player) ? ps : [...ps, player]));
     }
   };
 
   io.emit('server_status_change', { id, status: 'online' });
 
-  // Auto-Installer hooks
-  if (!hasJar && !hasBat && !hasSh) {
-    if (serverConfig.type === 'neoforge') {
-      const dummyProc = spawn('node', ['-e', 'setInterval(()=>{}, 1000)']); // keep alive dummy
-      activeProcesses[id] = dummyProc;
-      installNeoForge(id, serverConfig, serverPath, appendLog).then((success) => {
-        dummyProc.kill();
-        delete activeProcesses[id];
-        if (success) {
-           startProcess(id, serverConfig, serverPath);
-        } else {
-           activeProcesses[id] = spawn('node', ['-e', 'setTimeout(() => process.exit(1), 5000)']);
-        }
-      });
-      return;
-    } else if (serverConfig.type === 'fabric') {
-      const dummyProc = spawn('node', ['-e', 'setInterval(()=>{}, 1000)']); // keep alive dummy
-      activeProcesses[id] = dummyProc;
-      installFabric(id, serverConfig.version, serverPath, appendLog).then((success) => {
-        dummyProc.kill();
-        delete activeProcesses[id];
-        if (success) {
-           startProcess(id, serverConfig, serverPath);
-        } else {
-           activeProcesses[id] = spawn('node', ['-e', 'setTimeout(() => process.exit(1), 5000)']);
-        }
-      });
-      return;
-    } else if (serverConfig.type === 'forge') {
-      const dummyProc = spawn('node', ['-e', 'setInterval(()=>{}, 1000)']); // keep alive dummy
-      activeProcesses[id] = dummyProc;
-      installForge(id, serverConfig, serverPath, appendLog).then((success) => {
-        dummyProc.kill();
-        delete activeProcesses[id];
-        if (success) {
-          startProcess(id, serverConfig, serverPath);
-        } else {
-          activeProcesses[id] = spawn('node', ['-e', 'setTimeout(() => process.exit(1), 5000)']);
-        }
-      });
-      return;
-    }
+  // Nothing to run yet (first start of a modded server, or server.jar was
+  // deleted) — install it, then start. The placeholder stands in for the
+  // process meanwhile so the server reads as running and Stop cancels it. It
+  // used to be a real `node` child, which PCs without Node.js don't have: the
+  // unhandled spawn error ended the backend, so no modded server could ever be
+  // installed there.
+  const install = SERVER_INSTALLERS[serverConfig.type];
+  if (!hasServerFiles(serverPath) && install) {
+    const job = {
+      placeholder: true, pid: null, child: null, cancelled: false,
+      stdin: { writable: true, write: (cmd) => { if (/^stop\b/.test(cmd)) job.kill(); return true; } },
+      kill: () => { job.cancelled = true; processTree.killTree(job.child?.pid); },
+    };
+    activeProcesses[id] = job;
+    (async () => {
+      let failure = null;
+      try {
+        await install({ id, cfg: serverConfig, serverPath, appendLog, job });
+        if (!hasServerFiles(serverPath)) failure = 'the installer finished without producing a server';
+      } catch (err) { failure = err.message; }
+      if (activeProcesses[id] !== job) return; // deleted meanwhile
+      delete activeProcesses[id];
+      if (!failure && !job.cancelled && !shuttingDown) {
+        appendLog('[MineDash] Installed successfully!\n');
+        startProcess(id, serverConfig, serverPath);
+        return;
+      }
+      delete serverStates[id];
+      stopRequested.delete(id);
+      appendLog(job.cancelled
+        ? '[MineDash] Installation cancelled.\n'
+        : `[MineDash] Installation failed: ${failure}. Press Start to try again.\n`);
+      io.emit('server_status_change', { id, status: 'offline' });
+      if (!job.cancelled) io.emit(`crash_detected_${id}`, { type: 'install', message: `Couldn't install the server: ${failure}. Press Start to try again.`, tab: null });
+    })();
+    return;
   }
 
   // `windowsHide: true` keeps cmd.exe and java.exe from popping their own
@@ -2393,7 +2215,9 @@ function startProcess(id, serverConfig, serverPath) {
   }
 
   if (hasBat && process.platform === 'win32') {
-    mcProcess = spawn('cmd.exe', ['/c', 'run.bat', 'nogui'], { cwd: serverPath, env: spawnEnv, windowsHide: true });
+    // ".\" because cmd doesn't look in the current folder when
+    // NoDefaultCurrentDirectoryInExePath is set.
+    mcProcess = spawn('cmd.exe', ['/c', '.\\run.bat', 'nogui'], { cwd: serverPath, env: spawnEnv, windowsHide: true });
   } else if (hasSh && process.platform !== 'win32') {
     mcProcess = spawn('sh', ['run.sh', 'nogui'], { cwd: serverPath, env: spawnEnv });
   } else if (hasJar) {
@@ -2405,53 +2229,32 @@ function startProcess(id, serverConfig, serverPath) {
       'nogui'
     ], { cwd: serverPath, env: spawnEnv, windowsHide: true });
   } else {
-    // Dummy fallback
-    appendLog(`[MineDash] No server files found for ${id}, starting dummy process.\n`);
-    const dummyScript = `
-      console.log('Starting dummy server...');
-      console.log('Loading libraries, please wait...');
-      setTimeout(() => console.log('Done (1.2s)! For help, type "help"'), 2000);
-      let ticks = 0;
-      setInterval(() => {
-        ticks++;
-        if (ticks % 10 === 0) console.log('Dummy server tick: ' + ticks);
-      }, 1000);
-      process.stdin.on('data', data => {
-        const cmd = data.toString().trim();
-        console.log('<CONSOLE> issued server command: ' + cmd);
-        if (cmd === 'stop') {
-          console.log('Stopping server');
-          console.log('Saving chunks for level \\'ServerLevel\\'...');
-          setTimeout(() => process.exit(0), 1000);
-        }
-      });
-    `;
-    const dummyPath = path.join(serverPath, 'dummy.js');
-    fs.writeFileSync(dummyPath, dummyScript);
-    mcProcess = spawn('node', ['dummy.js'], { cwd: serverPath });
+    delete serverStates[id];
+    appendLog('[MineDash] This server has no server.jar or run script, and its type can\'t be installed automatically.\n');
+    io.emit('server_status_change', { id, status: 'offline' });
+    return;
   }
 
   activeProcesses[id] = mcProcess;
-
-  // Discover the actual JVM process PID
-  // IMPORTANT: On Windows, java.exe is a launcher shim (~1MB) that spawns the
-  // real JVM as a child process. So even "direct" java spawns need child PID discovery.
-  // We must ALWAYS walk the process tree to find the real JVM.
-  if (hasJar || hasBat || hasSh) {
-    console.log(`[MineDash PID] Spawned process PID ${mcProcess.pid} for server ${id}, will discover real JVM child...`);
-    discoverJavaPid(id, mcProcess.pid, serverPath);
-  } else {
-    // Dummy/fallback process — not Java, just monitor the spawned process directly
-    console.log(`[MineDash PID] Non-Java process PID ${mcProcess.pid} for server ${id}`);
-  }
+  // A server that dies while we write to it reports it here; unhandled, that
+  // would end the backend and every other server with it.
+  mcProcess.stdin.on('error', () => {});
+  // A multi-byte character split across two chunks must not turn into "??".
+  mcProcess.stdout.setEncoding('utf8');
+  mcProcess.stderr.setEncoding('utf8');
+  const outputEnded = new Promise(r => mcProcess.once('close', r));
+  startAutoBackupInterval(id, serverConfig);
+  discoverJavaPid(id, mcProcess);
 
   mcProcess.on('error', (err) => {
     appendLog(`[MineDash] Failed to start server process: ${err.message}\n`);
     if (err.code === 'ENOENT') {
       appendLog(`[MineDash] Java was not found. Make sure Java is installed and on your system PATH.\n`);
     }
+    if (mcProcess.pid) return; // e.g. a failed kill — it's still running
     delete activeProcesses[id];
     delete serverStates[id];
+    stopAutoBackupInterval(id);
     io.emit('server_status_change', { id, status: 'offline' });
   });
 
@@ -2463,220 +2266,304 @@ function startProcess(id, serverConfig, serverPath) {
     appendLog(data.toString());
   });
 
+  // Start again after an automatic fix or a crash. Goes through launchServer so
+  // it uses the current config and Java, and can't race the user's own Start.
+  const startAgain = (ms) => setTimeout(() => {
+    if (activeProcesses[id] || startingServers.has(id)) return;
+    launchServer(id).catch(err => serverLog(id, `[MineDash] Couldn't restart: ${err.message}\n`));
+  }, ms);
+
   mcProcess.on('exit', async (code) => {
-    delete activeProcesses[id];
+    // The process is gone but its last lines — usually the crash itself — can
+    // still be in the pipe.
+    await Promise.race([outputEnded, new Promise(r => setTimeout(r, 1500))]);
+    if (activeProcesses[id] === mcProcess) delete activeProcesses[id];
     delete serverStates[id];
     delete serverJavaPids[id];
+    forgetJvm(id);
+    stopAutoBackupInterval(id);
+    const stoppedOnPurpose = stopRequested.delete(id) || shuttingDown;
     appendLog(`\n[Server process exited with code ${code}]\n`);
     io.emit('server_status_change', { id, status: 'offline' });
 
     // If the server is being deleted, skip everything below — dep auto-install
     // would re-create files in a folder that's about to be wiped, and the
     // auto-restart timer would resurrect a deleted server.
-    if (deletingServers.has(id)) {
-      stopAutoBackupInterval(id);
+    if (deletingServers.has(id)) return;
+
+    // Stop / Restart were pressed: whatever the exit code, nothing needs
+    // fixing and nothing should bring it back except the restart itself.
+    if (stoppedOnPurpose) {
+      if (code === 0) delete depInstallHistory[id];
       return;
     }
 
     // ── Dependency crash detection ─────────────────────────────────────────
     // NOTE: Forge exits with code 0 even on dep failures, so check log content too.
-    const logText = (activeLogs[id] || []).join('');
-    if (code !== 0 || hasDependencyCrash(logText)) {
-      if (!depInstallHistory[id]) depInstallHistory[id] = new Set();
+    // This run's output only: the console buffer spans restarts, and an old
+    // crash still in it made a clean stop start the server again.
+    const logText = runLogText;
+    busyServers.set(id, 'being repaired after a crash — it will start again by itself');
+    try {
+      if (code !== 0 || hasDependencyCrash(logText)) {
+        if (!depInstallHistory[id]) depInstallHistory[id] = new Set();
 
-      // A mod that's present but the wrong version for another, or that
-      // declares it breaks another, can't be fixed by installing anything —
-      // installing is what the code below does. Repair those first: roll back
-      // the update that caused it, or swap in a version that fits.
-      const repairLoader = SERVER_MOD_LOADERS[serverConfig.type];
-      if (repairLoader && hasDependencyCrash(logText)) {
-        try {
-          const actions = await modCompat.repairMods({
-            modsDir: path.join(serverPath, 'mods'),
-            backupDir: path.join(serverPath, '.minedash-update-backup'),
-            cacheDir: path.join(serverPath, '.minedash-update-cache'),
-            loader: repairLoader, side: 'server', gameVersion: serverConfig.version,
-            api: MODRINTH_API, headers: MODRINTH_HEADERS,
-            tried: depInstallHistory[id], missing: false, crashLog: logText,
-            log: (msg) => appendLog(`[MineDash] ${msg}`),
-            hooks: serverModHooks(serverPath),
-          });
-          if (actions.length > 0) {
-            appendLog(`[MineDash] Fixed: ${actions.map(a => a.text).join('; ')}\n`);
+        // A mod that's present but the wrong version for another, or that
+        // declares it breaks another, can't be fixed by installing anything —
+        // installing is what the code below does. Repair those first: roll back
+        // the update that caused it, or swap in a version that fits.
+        const repairLoader = SERVER_MOD_LOADERS[serverConfig.type];
+        if (repairLoader && hasDependencyCrash(logText)) {
+          try {
+            const actions = await modCompat.repairMods({
+              modsDir: path.join(serverPath, 'mods'),
+              backupDir: path.join(serverPath, '.minedash-update-backup'),
+              cacheDir: path.join(serverPath, '.minedash-update-cache'),
+              loader: repairLoader, side: 'server', gameVersion: serverConfig.version,
+              api: MODRINTH_API, headers: MODRINTH_HEADERS,
+              tried: depInstallHistory[id], missing: false, crashLog: logText,
+              log: (msg) => appendLog(`[MineDash] ${msg}`),
+              hooks: serverModHooks(serverPath),
+            });
+            if (actions.length > 0) {
+              appendLog(`[MineDash] Fixed: ${actions.map(a => a.text).join('; ')}\n`);
+              appendLog('[MineDash] Restarting server...\n');
+              startAgain(3000);
+              return;
+            }
+          } catch (err) {
+            appendLog(`[MineDash] Mod conflict repair failed: ${err.message}\n`);
+          }
+        }
+
+        const allMissing = parseMissingModIds(logText);
+        // The jars know better than the log's wording, which changes between
+        // loader versions.
+        if (repairLoader && hasDependencyCrash(logText)) {
+          try {
+            for (const m of modDeps.missingModIds(path.join(serverPath, 'mods'), repairLoader)) {
+              if (!allMissing.includes(m.id)) allMissing.push(m.id);
+            }
+          } catch (_) { /* the log's own list still applies */ }
+        }
+        // Filter out IDs we've already tried for this server (avoid infinite loop)
+        const toInstall = allMissing.filter(mid => !depInstallHistory[id].has(mid));
+
+        if (toInstall.length > 0) {
+          toInstall.forEach(mid => depInstallHistory[id].add(mid));
+          appendLog(`\n[MineDash] Missing mods detected: ${toInstall.join(', ')}\n`);
+          appendLog('[MineDash] Auto-installing missing dependencies...\n');
+
+          const installed = await findAndInstallMissingDeps(toInstall, serverConfig, serverPath, appendLog);
+
+          if (installed.length > 0) {
+            appendLog(`[MineDash] Installed ${installed.length} mod(s): ${installed.map(m => m.title).join(', ')}\n`);
             appendLog('[MineDash] Restarting server...\n');
-            setTimeout(() => { if (!activeProcesses[id]) startProcess(id, serverConfig, serverPath); }, 3000);
-            return;
+            startAgain(3000);
+            return; // Skip normal auto-restart — we're handling it
+          } else {
+            appendLog('[MineDash] Could not find the missing mods on Modrinth. Please install them manually.\n');
+          }
+        }
+      } else if (code === 0 && !hasDependencyCrash(logText)) {
+        // Clean successful run — reset dep history so future restarts start fresh
+        delete depInstallHistory[id];
+      }
+      // ──────────────────────────────────────────────────────────────────────
+
+      // ── Everything else that crashes (backend/crash-fix.js) ────────────────
+      // A mod whose mixins no longer fit, a mod throwing during setup, a
+      // client-only mod on the server, a jar for another loader, duplicates,
+      // corrupt jars/configs, the wrong Java, out of memory. Only fixes that
+      // can't cost a world anything; the rest becomes a plain-English banner.
+      let crashBannerSent = false;
+      if (crashFix.endedInCrash(code, runLogText)) {
+        if (!depInstallHistory[id]) depInstallHistory[id] = new Set();
+        const tried = depInstallHistory[id];
+        const relaunches = [...tried].filter(k => k.startsWith('relaunch|')).length;
+        try {
+          const findings = relaunches < 6 ? crashFix.diagnose(runLogText, { side: 'server' }) : [];
+          if (findings.length) {
+            const loader = SERVER_MOD_LOADERS[serverConfig.type] || serverConfig.type;
+            const { actions, report } = await crashFix.fixCrash(findings, {
+              modsDir: path.join(serverPath, 'mods'),
+              root: serverPath,
+              backupDir: path.join(serverPath, '.minedash-update-backup'),
+              cacheDir: path.join(serverPath, '.minedash-update-cache'),
+              loader, side: 'server', gameVersion: serverConfig.version,
+              api: MODRINTH_API, headers: MODRINTH_HEADERS,
+              tried,
+              log: (msg) => appendLog(`[MineDash] ${msg}`),
+              hooks: {
+                ...serverModHooks(serverPath),
+                onDisabled: async () => {},
+                versionOfJar: async (p) => {
+                  try { return await modrinthResolve.versionForSha1(await fileSha1(p), { api: MODRINTH_API, headers: MODRINTH_HEADERS }); } catch (_) { return null; }
+                },
+                useJava: async (major) => {
+                  try {
+                    serverJavaPaths[id] = await ensureManagedJavaSingleFlight(major, () => {});
+                    await updateServer(id, (s) => { s.javaMajor = major; });
+                    return true;
+                  } catch (err) {
+                    appendLog(`[MineDash] Couldn't install Java ${major}: ${err.message}\n`);
+                    return false;
+                  }
+                },
+                raiseRam: async () => {
+                  const toGb = (s) => { const m = /^(\d+)\s*([GgMm])?/.exec(String(s || '')); if (!m) return null; return (m[2] || 'G').toUpperCase() === 'M' ? Math.round(+m[1] / 1024) : +m[1]; };
+                  const cur = toGb(serverConfig.maxRam) || 4;
+                  const cap = Math.max(2, Math.floor((os.totalmem() / (1024 ** 3)) * 0.6));
+                  const next = Math.min(cur + 2, cap);
+                  if (next <= cur) return null;
+                  await updateServer(id, (s) => { s.minRam = s.maxRam = `${next}G`; });
+                  applyServerRamToJvmArgs(serverPath, `${next}G`, `${next}G`);
+                  return `${next} GB`;
+                },
+                stashClientMod: async (file) => {
+                  const stash = clientModsStashDir(serverPath);
+                  await fs.ensureDir(stash);
+                  await fs.move(path.join(serverPath, 'mods', file), path.join(stash, file), { overwrite: true });
+                  return true;
+                },
+              },
+            });
+            if (actions.length) {
+              tried.add(`relaunch|${relaunches}`);
+              appendLog(`[MineDash] Fixed: ${actions.map(a => a.text).join('; ')}\n`);
+              appendLog('[MineDash] Restarting server...\n');
+              startAgain(3000);
+              return;
+            }
+            if (report.length) {
+              appendLog(`[MineDash] ${report.join(' ')}\n`);
+              io.emit(`crash_detected_${id}`, { type: 'autofix', message: report.join(' '), tab: SERVER_MOD_LOADERS[serverConfig.type] ? 'mods' : null });
+              crashBannerSent = true;
+            }
           }
         } catch (err) {
-          appendLog(`[MineDash] Mod conflict repair failed: ${err.message}\n`);
+          appendLog(`[MineDash] Crash auto-fix failed: ${err.message}\n`);
         }
       }
 
-      const allMissing = parseMissingModIds(logText);
-      // Filter out IDs we've already tried for this server (avoid infinite loop)
-      const toInstall = allMissing.filter(mid => !depInstallHistory[id].has(mid));
-
-      if (toInstall.length > 0) {
-        toInstall.forEach(mid => depInstallHistory[id].add(mid));
-        appendLog(`\n[MineDash] Missing mods detected: ${toInstall.join(', ')}\n`);
-        appendLog('[MineDash] Auto-installing missing dependencies...\n');
-
-        const installed = await findAndInstallMissingDeps(toInstall, serverConfig, serverPath, appendLog);
-
-        if (installed.length > 0) {
-          appendLog(`[MineDash] Installed ${installed.length} mod(s): ${installed.map(m => m.title).join(', ')}\n`);
-          appendLog('[MineDash] Restarting server...\n');
-          setTimeout(() => { if (!activeProcesses[id]) startProcess(id, serverConfig, serverPath); }, 3000);
-          return; // Skip normal auto-restart — we're handling it
-        } else {
-          appendLog('[MineDash] Could not find the missing mods on Modrinth. Please install them manually.\n');
+      // ── Plain-English crash detection (only if dep installer didn't handle it) ─
+      if (!crashBannerSent && code !== 0 && !hasDependencyCrash(logText)) {
+        const crash = detectCrash(logText, path.join(serverPath, 'mods'));
+        if (crash) {
+          io.emit(`crash_detected_${id}`, crash);
         }
       }
-    } else if (code === 0 && !hasDependencyCrash(logText)) {
-      // Clean successful run — reset dep history so future restarts start fresh
-      delete depInstallHistory[id];
-    }
-    // ──────────────────────────────────────────────────────────────────────
+      // ──────────────────────────────────────────────────────────────────────────
 
-    // ── Everything else that crashes (backend/crash-fix.js) ────────────────
-    // A mod whose mixins no longer fit, a mod throwing during setup, a
-    // client-only mod on the server, a jar for another loader, duplicates,
-    // corrupt jars/configs, the wrong Java, out of memory. Only fixes that
-    // can't cost a world anything; the rest becomes a plain-English banner.
-    let crashBannerSent = false;
-    if (crashFix.endedInCrash(code, runLogText)) {
-      if (!depInstallHistory[id]) depInstallHistory[id] = new Set();
-      const tried = depInstallHistory[id];
-      const relaunches = [...tried].filter(k => k.startsWith('relaunch|')).length;
-      try {
-        const findings = relaunches < 6 ? crashFix.diagnose(runLogText, { side: 'server' }) : [];
-        if (findings.length) {
-          const loader = SERVER_MOD_LOADERS[serverConfig.type] || serverConfig.type;
-          const { actions, report } = await crashFix.fixCrash(findings, {
-            modsDir: path.join(serverPath, 'mods'),
-            root: serverPath,
-            backupDir: path.join(serverPath, '.minedash-update-backup'),
-            cacheDir: path.join(serverPath, '.minedash-update-cache'),
-            loader, side: 'server', gameVersion: serverConfig.version,
-            api: MODRINTH_API, headers: MODRINTH_HEADERS,
-            tried,
-            log: (msg) => appendLog(`[MineDash] ${msg}`),
-            hooks: {
-              ...serverModHooks(serverPath),
-              onDisabled: async () => {},
-              versionOfJar: async (p) => {
-                try { return await modrinthResolve.versionForSha1(await fileSha1(p), { api: MODRINTH_API, headers: MODRINTH_HEADERS }); } catch (_) { return null; }
-              },
-              useJava: async (major) => {
-                try {
-                  serverJavaPaths[id] = await ensureManagedJavaSingleFlight(major, () => {});
-                  serverConfig.javaMajor = major;
-                  const all = await getServers();
-                  const s = all.find(x => x.id === id);
-                  if (s) { s.javaMajor = major; await saveServers(all); }
-                  return true;
-                } catch (err) {
-                  appendLog(`[MineDash] Couldn't install Java ${major}: ${err.message}\n`);
-                  return false;
-                }
-              },
-              raiseRam: async () => {
-                const toGb = (s) => { const m = /^(\d+)\s*([GgMm])?/.exec(String(s || '')); if (!m) return null; return (m[2] || 'G').toUpperCase() === 'M' ? Math.round(+m[1] / 1024) : +m[1]; };
-                const cur = toGb(serverConfig.maxRam) || 4;
-                const cap = Math.max(2, Math.floor((os.totalmem() / (1024 ** 3)) * 0.6));
-                const next = Math.min(cur + 2, cap);
-                if (next <= cur) return null;
-                serverConfig.minRam = serverConfig.maxRam = `${next}G`;
-                const all = await getServers();
-                const s = all.find(x => x.id === id);
-                if (s) { s.minRam = s.maxRam = `${next}G`; await saveServers(all); }
-                applyServerRamToJvmArgs(serverPath, `${next}G`, `${next}G`);
-                return `${next} GB`;
-              },
-              stashClientMod: async (file) => {
-                const stash = clientModsStashDir(serverPath);
-                await fs.ensureDir(stash);
-                await fs.move(path.join(serverPath, 'mods', file), path.join(stash, file), { overwrite: true });
-                return true;
-              },
-            },
-          });
-          if (actions.length) {
-            tried.add(`relaunch|${relaunches}`);
-            appendLog(`[MineDash] Fixed: ${actions.map(a => a.text).join('; ')}\n`);
-            appendLog('[MineDash] Restarting server...\n');
-            setTimeout(() => { if (!activeProcesses[id]) startProcess(id, serverConfig, serverPath); }, 3000);
-            return;
-          }
-          if (report.length) {
-            appendLog(`[MineDash] ${report.join(' ')}\n`);
-            io.emit(`crash_detected_${id}`, { type: 'autofix', message: report.join(' '), tab: SERVER_MOD_LOADERS[serverConfig.type] ? 'mods' : null });
-            crashBannerSent = true;
-          }
-        }
-      } catch (err) {
-        appendLog(`[MineDash] Crash auto-fix failed: ${err.message}\n`);
+      // Normal auto-restart logic
+      const config = (await getServers()).find(s => s.id === id);
+      if (config && config.autoRestart && code !== 0) {
+        serverLog(id, `\n[Auto-Restart] Server crashed. Restarting in 5 seconds...\n`);
+        startAgain(5000);
       }
-    }
-
-    // Stop auto-backup interval when server exits
-    stopAutoBackupInterval(id);
-
-    // ── Plain-English crash detection (only if dep installer didn't handle it) ─
-    if (!crashBannerSent && code !== 0 && !hasDependencyCrash(logText)) {
-      const crash = detectCrash(logText, path.join(serverPath, 'mods'));
-      if (crash) {
-        io.emit(`crash_detected_${id}`, crash);
-      }
-    }
-    // ──────────────────────────────────────────────────────────────────────────
-
-    // Normal auto-restart logic
-    const servers = await getServers();
-    const config = servers.find(s => s.id === id);
-    if (config && config.autoRestart && code !== 0) {
-      io.emit(`console_${id}`, `\n[Auto-Restart] Server crashed. Restarting in 5 seconds...\n`);
-      setTimeout(() => {
-        if (!activeProcesses[id]) {
-          startProcess(id, config, serverPath);
-        }
-      }, 5000);
+    } catch (err) {
+      console.error(`[MineDash] exit handling for ${id} failed:`, err);
+    } finally {
+      busyServers.delete(id);
     }
   });
 
   return mcProcess;
 }
 
+// Start a server the way the Start button does. Every start goes through here —
+// restarts, scheduled restarts, crash recovery, backup restore — so they all get
+// the current config, the right Java and the same "already running" checks.
+// Throws an httpError when it can't.
+async function launchServer(id, { allowMismatch = mismatchAllowed.has(id) } = {}) {
+  if (shuttingDown) throw httpError(409, 'MineDash is shutting down.');
+  if (activeProcesses[id]) throw httpError(400, 'Server is already running');
+  if (startingServers.has(id)) throw httpError(409, 'Server is already starting');
+  if (busyServers.has(id)) throw httpError(409, `This server is ${busyServers.get(id)}.`);
+  startingServers.add(id);
+  try {
+    const serverConfig = (await getServers()).find(s => s.id === id);
+    if (!serverConfig) throw httpError(404, 'Server not found');
+    if (allowMismatch) mismatchAllowed.add(id);
+    await resolveJavaForStart(id, serverConfig, allowMismatch);
+
+    // The Java download can take minutes — use the config as it is now, and
+    // don't bring back a server that was deleted meanwhile.
+    const current = (await getServers()).find(s => s.id === id);
+    if (!current || deletingServers.has(id)) throw httpError(404, 'Server not found');
+    if (await closeLeftoverJvm(id)) {
+      serverLog(id, '[MineDash] This server was still running from an earlier session — closed it before starting.\n');
+    }
+    const serverPath = path.join(INSTANCES_DIR, id);
+    await fs.ensureDir(serverPath);
+    stopRequested.delete(id);
+    startProcess(id, current, serverPath);
+  } finally {
+    startingServers.delete(id);
+  }
+}
+
+// Ask a server to stop and wait for it. False if it's still up after `ms`.
+async function stopAndWait(id, ms) {
+  const proc = activeProcesses[id];
+  if (!proc) return true;
+  stopRequested.add(id);
+  sendCommand(proc, 'stop');
+  const until = Date.now() + ms;
+  while (activeProcesses[id] === proc) {
+    if (Date.now() > until) return false;
+    await new Promise(r => setTimeout(r, 250));
+  }
+  return true;
+}
+
+// End a server's whole process tree now, without saving.
+async function forceStop(id) {
+  const proc = activeProcesses[id];
+  if (!proc) return;
+  stopRequested.add(id);
+  if (proc.placeholder) { proc.kill(); return; }
+  await processTree.killTree(proc.pid);
+  // The JVM can outlive a run.bat wrapper that already exited.
+  if (processTree.isAlive(serverJavaPids[id])) await processTree.killTree(serverJavaPids[id]);
+}
+
+// Stop (if running) and start again. Pressing Stop meanwhile cancels the start.
+async function restartServer(id) {
+  if (pendingRestarts.has(id)) return;
+  pendingRestarts.add(id);
+  try {
+    if (!await stopAndWait(id, 120000)) {
+      serverLog(id, "[MineDash] The server didn't stop within 2 minutes, so it wasn't restarted. Use Force stop if it's stuck.\n");
+      return;
+    }
+    if (pendingRestarts.has(id)) await launchServer(id);
+  } finally {
+    pendingRestarts.delete(id);
+  }
+}
+
 app.post('/api/servers/:id/start', async (req, res) => {
   const { id } = req.params;
-  if (activeProcesses[id]) {
-    return res.status(400).json({ error: 'Server is already running' });
-  }
+  await launchServer(id, {
+    ...(req.query.allowMismatch === 'true' || req.body?.allowMismatch === true ? { allowMismatch: true } : {}),
+  });
+  res.json({ message: 'Server started', javaPath: serverJavaPaths[id] });
+});
 
-  const servers = await getServers();
-  const serverConfig = servers.find(s => s.id === id);
-  if (!serverConfig) return res.status(404).json({ error: 'Server not found' });
-
-  const allowMismatch = req.query.allowMismatch === 'true' || req.body?.allowMismatch === true;
-
-  // Resolve the Java exe this server should run on. We prefer an exact-major
-  // match — both "too old" and "too new" Java break specific Forge builds
-  // (e.g. Java 25 + Forge 1.20.1 = mixin transformer crashes). If we don't
-  // have the right major locally yet, download it from Adoptium into the
-  // managed pool. Progress streams to the server console so the user sees
-  // what's happening on first start.
+// Resolve the Java exe a server should run on into serverJavaPaths[id]. We
+// prefer an exact-major match — both "too old" and "too new" Java break
+// specific Forge builds (e.g. Java 25 + Forge 1.20.1 = mixin transformer
+// crashes). If we don't have the right major locally yet, download it from
+// Adoptium into the managed pool. Progress streams to the server console so the
+// user sees what's happening on first start.
+async function resolveJavaForStart(id, serverConfig, allowMismatch) {
   const resolved = resolveJavaForServer(serverConfig);
   if (resolved.path) {
     serverJavaPaths[id] = resolved.path;
   } else if (!allowMismatch) {
     const requiredMajor = resolved.requiredMajor;
-    // Stream progress into the server's console buffer so it shows up in the UI.
-    activeLogs[id] = activeLogs[id] || [];
-    const pushLog = (line) => {
-      activeLogs[id].push(line);
-      if (activeLogs[id].length > 500) activeLogs[id].shift();
-      io.emit(`console_${id}`, line);
-    };
+    const pushLog = (line) => serverLog(id, line);
     pushLog(`[MineDash] Auto-installing Java ${requiredMajor} for Minecraft ${serverConfig.version}...\n`);
     let lastReportedPct = -1;
     try {
@@ -2702,8 +2589,7 @@ app.post('/api/servers/:id/start', async (req, res) => {
       // Surface the failure to the user (the console already shows the reason).
       // They can still force a start on whatever system Java they have via
       // allowMismatch=true.
-      return res.status(500).json({
-        error: `Couldn't install Java ${requiredMajor}: ${err.message}`,
+      throw httpError(500, `Couldn't install Java ${requiredMajor}: ${err.message}`, {
         code: 'java-install-failed',
         requiredMajor,
         mcVersion: serverConfig.version,
@@ -2714,89 +2600,82 @@ app.post('/api/servers/:id/start', async (req, res) => {
     // whatever system Java is on PATH. Old behavior.
     serverJavaPaths[id] = getJavaPath();
   }
+}
 
-  const serverPath = path.join(INSTANCES_DIR, id);
-  await fs.ensureDir(serverPath);
-
-  startProcess(id, serverConfig, serverPath);
-
-  // Start auto-backup interval if configured
-  startAutoBackupInterval(id, serverConfig);
-
-  res.json({ message: 'Server started', javaPath: serverJavaPaths[id] });
-});
-
+// `?force=1` ends the process tree without saving — for a server that's hung
+// and ignores "stop".
 app.post('/api/servers/:id/stop', async (req, res) => {
   const { id } = req.params;
-  const mcProcess = activeProcesses[id];
-  if (!mcProcess) return res.status(400).json({ error: 'Server is not running' });
-
-  mcProcess.stdin.write('stop\n');
+  const proc = activeProcesses[id];
+  pendingRestarts.delete(id);
+  if (!proc) return res.status(400).json({ error: 'Server is not running' });
+  if (req.query.force === '1') {
+    serverLog(id, '[MineDash] Force stopping — anything since the last save is lost.\n');
+    await forceStop(id);
+    return res.json({ message: 'Server force stopped' });
+  }
+  stopRequested.add(id);
+  sendCommand(proc, 'stop');
   res.json({ message: 'Stop command sent' });
 });
 
 app.post('/api/servers/:id/restart', async (req, res) => {
   const { id } = req.params;
-  const mcProcess = activeProcesses[id];
-  if (!mcProcess) return res.status(400).json({ error: 'Server is not running' });
-
-  mcProcess.stdin.write('stop\n');
-  
-  const servers = await getServers();
-  const config = servers.find(s => s.id === id);
-  const serverPath = path.join(INSTANCES_DIR, id);
-  
-  // Wait for it to exit then start again
-  const checkInterval = setInterval(() => {
-    if (!activeProcesses[id]) {
-      clearInterval(checkInterval);
-      if (config) {
-        startProcess(id, config, serverPath);
-      }
-    }
-  }, 1000);
-  
+  if (!activeProcesses[id]) return res.status(400).json({ error: 'Server is not running' });
+  restartServer(id).catch(err => serverLog(id, `[MineDash] Couldn't restart: ${err.message}\n`));
   res.json({ message: 'Restart command sent' });
 });
 
+// fs.remove, retried: Windows keeps a dead process's files locked for a moment.
+async function removeWithRetry(target, tries = 10) {
+  for (let i = 1; ; i++) {
+    try { await fs.remove(target); return; }
+    catch (err) {
+      if (i >= tries) throw err;
+      await new Promise(r => setTimeout(r, 500));
+    }
+  }
+}
+
 app.delete('/api/servers/:id', async (req, res) => {
   const { id } = req.params;
+  if (!(await getServers()).some(s => s.id === id)) return res.status(404).json({ error: 'Server not found' });
+  if (busyServers.has(id)) return res.status(409).json({ error: `This server is ${busyServers.get(id)}. Try again in a moment.` });
 
   // Mark as deleting BEFORE killing the process so the async exit handler
   // (which fires after kill) skips dep auto-install and auto-restart logic.
   deletingServers.add(id);
-  // Stop the auto-backup interval explicitly — when the server isn't running
-  // there's no exit handler to clean it up.
-  stopAutoBackupInterval(id);
-
-  if (activeProcesses[id]) {
-    activeProcesses[id].kill('SIGKILL');
-    delete activeProcesses[id];
-  }
-  delete depInstallHistory[id];
-
-  let servers = await getServers();
-  const serverExists = servers.find(s => s.id === id);
-  if (!serverExists) {
-    deletingServers.delete(id);
-    return res.status(404).json({ error: 'Server not found' });
-  }
-
-  servers = servers.filter(s => s.id !== id);
-  await saveServers(servers);
-
-  const serverPath = path.join(INSTANCES_DIR, id);
   try {
-    await fs.remove(serverPath);
-  } catch (err) {
-    console.error('Failed to delete server files:', err);
-  }
+    pendingRestarts.delete(id);
+    // The whole tree: with only cmd.exe gone, the JVM kept running and kept
+    // the folder locked, so the "deleted" server lived on.
+    const proc = activeProcesses[id];
+    await forceStop(id);
+    for (let i = 0; i < 40 && proc && activeProcesses[id] === proc && !proc.placeholder; i++) {
+      await new Promise(r => setTimeout(r, 250));
+    }
+    await closeLeftoverJvm(id);
 
-  io.emit('server_deleted', id);
-  res.json({ message: 'Server deleted' });
-  // Release the flag once the response is sent — the exit handler has had
-  // plenty of time to fire by now.
-  deletingServers.delete(id);
+    await updateServers((servers) => {
+      const idx = servers.findIndex(s => s.id === id);
+      if (idx !== -1) servers.splice(idx, 1);
+    });
+    let warning;
+    try { await removeWithRetry(path.join(INSTANCES_DIR, id)); }
+    catch (err) {
+      console.error('Failed to delete server files:', err);
+      warning = `The server was removed, but some of its files are in use and are still at ${path.join(INSTANCES_DIR, id)}`;
+    }
+
+    stopAutoBackupInterval(id);
+    for (const map of [activeProcesses, activeLogs, serverStates, serverJavaPids, serverJavaPaths, depInstallHistory, folderSizeCache]) delete map[id];
+    stopRequested.delete(id);
+    mismatchAllowed.delete(id);
+    io.emit('server_deleted', id);
+    res.json({ message: 'Server deleted', warning });
+  } finally {
+    deletingServers.delete(id);
+  }
 });
 
 // Logs Endpoint
@@ -2829,13 +2708,17 @@ app.get('/api/servers/:id/stats', (req, res) => {
 // Player Command endpoint
 app.post('/api/servers/:id/command', async (req, res) => {
   const { id } = req.params;
-  const { command } = req.body;
+  // One line, one command — a pasted newline would run whatever follows it.
+  const command = String(req.body?.command ?? '').split(/[\r\n]/)[0].trim().replace(/^\//, '');
   const mcProcess = activeProcesses[id];
 
-  if (!mcProcess) return res.status(400).json({ error: 'Server is offline' });
+  if (!command) return res.status(400).json({ error: 'No command given' });
+  if (!mcProcess || mcProcess.placeholder) return res.status(400).json({ error: 'Server is offline' });
 
-  io.emit(`console_${id}`, `[Console] Ran command: /${command}\n`);
-  mcProcess.stdin.write(command + '\n');
+  // Typing "stop" is the same decision as pressing Stop.
+  if (/^stop$/i.test(command)) { stopRequested.add(id); pendingRestarts.delete(id); }
+  serverLog(id, `[Console] Ran command: /${command}\n`);
+  if (!sendCommand(mcProcess, command)) return res.status(409).json({ error: 'The server is shutting down.' });
   res.json({ message: 'Command sent' });
 });
 
@@ -2920,9 +2803,13 @@ app.post('/api/servers/:id/player-lists/:list', async (req, res) => {
     return res.status(400).json({ error: 'Name (or IP) is required' });
   }
   const trimmed = name.trim();
+  // These end up in a console command, where a newline starts another one.
+  if (/[\r\n]/.test(trimmed) || /[\r\n]/.test(String(reason || ''))) {
+    return res.status(400).json({ error: 'Names and reasons must be a single line' });
+  }
 
   const mcProcess = activeProcesses[id];
-  if (mcProcess) {
+  if (mcProcess && !mcProcess.placeholder) {
     // Live server: send the matching command. The server rewrites the file
     // itself and any UUID lookups happen inside Minecraft.
     let cmd;
@@ -2930,8 +2817,8 @@ app.post('/api/servers/:id/player-lists/:list', async (req, res) => {
     else if (list === 'ops') cmd = `op ${trimmed}`;
     else if (list === 'banned') cmd = `ban ${trimmed}${reason ? ' ' + reason : ''}`;
     else if (list === 'banned-ips') cmd = `ban-ip ${trimmed}${reason ? ' ' + reason : ''}`;
-    io.emit(`console_${id}`, `[MineDash] /${cmd}\n`);
-    mcProcess.stdin.write(cmd + '\n');
+    serverLog(id, `[MineDash] /${cmd}\n`);
+    sendCommand(mcProcess, cmd);
     return res.json({ message: 'Command sent', via: 'command' });
   }
 
@@ -2982,17 +2869,18 @@ app.post('/api/servers/:id/player-lists/:list', async (req, res) => {
 app.delete('/api/servers/:id/player-lists/:list/:name', async (req, res) => {
   const { id, list, name } = req.params;
   if (!PLAYER_LIST_FILES[list]) return res.status(400).json({ error: 'Unknown list' });
-  const trimmed = decodeURIComponent(name).trim();
+  const trimmed = name.trim(); // Express already decoded it
+  if (/[\r\n]/.test(trimmed)) return res.status(400).json({ error: 'Invalid name' });
 
   const mcProcess = activeProcesses[id];
-  if (mcProcess) {
+  if (mcProcess && !mcProcess.placeholder) {
     let cmd;
     if (list === 'whitelist') cmd = `whitelist remove ${trimmed}`;
     else if (list === 'ops') cmd = `deop ${trimmed}`;
     else if (list === 'banned') cmd = `pardon ${trimmed}`;
     else if (list === 'banned-ips') cmd = `pardon-ip ${trimmed}`;
-    io.emit(`console_${id}`, `[MineDash] /${cmd}\n`);
-    mcProcess.stdin.write(cmd + '\n');
+    serverLog(id, `[MineDash] /${cmd}\n`);
+    sendCommand(mcProcess, cmd);
     return res.json({ message: 'Command sent', via: 'command' });
   }
 
@@ -3020,7 +2908,9 @@ async function readModMetadata(modsPath) {
   return {};
 }
 async function writeModMetadata(modsPath, meta) {
-  await fs.writeFile(path.join(modsPath, MOD_META_FILE), JSON.stringify(meta, null, 2));
+  const file = path.join(modsPath, MOD_META_FILE);
+  await fs.writeFile(`${file}.tmp`, JSON.stringify(meta, null, 2));
+  await fs.move(`${file}.tmp`, file, { overwrite: true });
 }
 
 // SHA1 of a file, streamed (so we don't load 100 MB jars into RAM).
@@ -3034,73 +2924,51 @@ async function fileSha1(filePath) {
   });
 }
 
-// Look up a mod on Modrinth by file hash. Returns { iconUrl, title, projectId, clientSide,
-// serverSide, gameVersions, loaders } or null. clientSide/serverSide come from the project
-// (constant across versions); gameVersions/loaders describe the exact installed jar so we
-// can flag a mod as incompatible with the current MC version or loader.
-async function lookupModrinthByHash(sha1) {
-  try {
-    const headers = { 'User-Agent': 'MineDash/1.0 mod-icon-resolver' };
-    const versionRes = await axios.get(`https://api.modrinth.com/v2/version_file/${sha1}`, {
-      params: { algorithm: 'sha1' },
-      headers,
-      timeout: 8000,
-    });
-    const projectId = versionRes.data?.project_id;
-    if (!projectId) return null;
-    const projRes = await axios.get(`https://api.modrinth.com/v2/project/${projectId}`, {
-      headers,
-      timeout: 8000,
-    });
-    return {
-      iconUrl: projRes.data?.icon_url || null,
-      title: projRes.data?.title || null,
-      projectId,
-      clientSide: projRes.data?.client_side || null,
-      serverSide: projRes.data?.server_side || null,
-      gameVersions: Array.isArray(versionRes.data?.game_versions) ? versionRes.data.game_versions : [],
-      loaders: Array.isArray(versionRes.data?.loaders) ? versionRes.data.loaders : [],
-    };
-  } catch (_) {
-    return null;
-  }
-}
-
-// For any jar without metadata, hash it and ask Modrinth. Persist results to .minedash-mods.json
-// so subsequent GETs are instant. `lookedUp: true` is set on misses too, to skip re-querying.
+// Identify jars that have no metadata yet (hash → Modrinth, in bulk) and cache
+// the answer in .mod-metadata.json, so later loads are instant. Real misses are
+// cached too, as `lookedUp: LOOKUP_VERSION`; when Modrinth can't be asked
+// nothing is, and the next load tries again. Entries marked by older builds
+// (`lookedUp: true` with no project) are asked about once more — those builds
+// recorded rate limits and outages as "not on Modrinth".
+const LOOKUP_VERSION = 2;
 async function enrichModMetadata(modsPath, meta, jarFiles) {
-  const tasks = [];
-  for (const f of jarFiles) {
+  const todo = jarFiles.filter((f) => {
+    const m = meta[f.replace(/\.disabled$/, '')];
+    if (!m) return true;
+    if (m.lookedUp === LOOKUP_VERSION) return false;
+    const hasSideInfo = Object.prototype.hasOwnProperty.call(m, 'clientSide');
+    return !(m.projectId && (m.iconUrl || m.lookedUp) && hasSideInfo);
+  });
+  if (todo.length === 0) return false;
+
+  const hashes = new Map(); // filename -> sha1
+  await runWithConcurrency(todo.map(f => async () => {
+    try { hashes.set(f, await fileSha1(path.join(modsPath, f))); } catch (_) { /* vanished mid-listing */ }
+  }), 8);
+  let found;
+  try { found = await identifyBySha1([...new Set(hashes.values())], { api: MODRINTH_API, headers: MODRINTH_HEADERS }); }
+  catch (err) { connectivity.noteUpstreamFailure(err); return false; }
+
+  const added = {};
+  for (const [f, sha1] of hashes) {
     const base = f.replace(/\.disabled$/, '');
-    const existing = meta[base];
-    // Skip if already enriched. Older entries (before the side/version fields were
-    // captured) may have `lookedUp: true` but no `clientSide` key — re-look those
-    // up so the new "client-only" and "wrong version" detection has data to work with.
-    const hasSideInfo = existing && Object.prototype.hasOwnProperty.call(existing, 'clientSide');
-    if (existing && (existing.iconUrl || existing.lookedUp) && hasSideInfo) continue;
-    tasks.push((async () => {
-      try {
-        const sha1 = await fileSha1(path.join(modsPath, f));
-        const info = await lookupModrinthByHash(sha1);
-        meta[base] = {
-          ...(existing || {}),
-          iconUrl: info?.iconUrl || null,
-          title: info?.title || existing?.title || null,
-          projectId: info?.projectId || existing?.projectId || null,
-          clientSide: info?.clientSide || existing?.clientSide || null,
-          serverSide: info?.serverSide || existing?.serverSide || null,
-          gameVersions: info?.gameVersions || existing?.gameVersions || [],
-          loaders: info?.loaders || existing?.loaders || [],
-          lookedUp: true,
-        };
-      } catch (_) {
-        meta[base] = { ...(existing || {}), lookedUp: true };
-      }
-    })());
+    const existing = meta[base] || {};
+    const info = found.get(sha1) || {};
+    added[base] = meta[base] = {
+      ...existing,
+      iconUrl: info.iconUrl || existing.iconUrl || null,
+      title: info.title || existing.title || null,
+      projectId: info.projectId || existing.projectId || null,
+      clientSide: info.clientSide || existing.clientSide || null,
+      serverSide: info.serverSide || existing.serverSide || null,
+      gameVersions: info.gameVersions || existing.gameVersions || [],
+      loaders: info.loaders || existing.loaders || [],
+      lookedUp: LOOKUP_VERSION,
+    };
   }
-  if (tasks.length === 0) return false;
-  await Promise.allSettled(tasks);
-  try { await writeModMetadata(modsPath, meta); } catch (_) {}
+  // Merge into the file as it is now: a mod installed while we were asking
+  // has written its own entry.
+  try { await writeModMetadata(modsPath, { ...(await readModMetadata(modsPath)), ...added }); } catch (_) {}
   return true;
 }
 
@@ -3211,7 +3079,7 @@ app.get('/api/servers/:id/mods/export-zip', async (req, res) => {
     const archive = archiver('zip', { zlib: { level: 6 } });
     archive.on('error', (err) => {
       console.error('Mods ZIP export error:', err);
-      try { res.status(500).end(); } catch (_) {}
+      res.destroy(err); // headers are already out — break the download instead of faking a complete one
     });
     archive.pipe(res);
 
@@ -3228,32 +3096,84 @@ app.get('/api/servers/:id/mods/export-zip', async (req, res) => {
   }
 });
 
-// List installed plugins for a Paper server
-app.get('/api/servers/:id/plugins', async (req, res) => {
-  const { id } = req.params;
-  const pluginsPath = path.join(INSTANCES_DIR, id, 'plugins');
+// ─── Installed plugins (Paper) ────────────────────────────────────────────────
+const PLUGIN_META_FILE = '.minedash-plugins.json';
+const pluginsDirOf = (id) => path.join(INSTANCES_DIR, id, 'plugins');
+const isPluginJar = (f) => /\.jar(\.disabled)?$/i.test(f) && !f.startsWith('.');
+const readPluginMeta = async (dir) => { try { return await fs.readJson(path.join(dir, PLUGIN_META_FILE)); } catch (_) { return {}; } };
+const writePluginMeta = (dir, meta) => fs.writeJson(path.join(dir, PLUGIN_META_FILE), meta, { spaces: 2 });
+
+// The name and version a plugin jar declares in its plugin.yml. Paper refuses
+// to load two jars with the same name, so this is what makes a jar "the same
+// plugin", whatever its file is called.
+const pluginInfoCache = new Map(); // path -> { stamp, info }
+function readPluginInfo(jarPath) {
   try {
-    await fs.ensureDir(pluginsPath);
-    const metaPath = path.join(pluginsPath, '.minedash-plugins.json');
-    let meta = {};
-    try { meta = await fs.readJson(metaPath); } catch (_) {}
-    const files = await fs.readdir(pluginsPath);
-    const plugins = files.filter(f => f.endsWith('.jar')).map(f => {
-      const stats = fs.statSync(path.join(pluginsPath, f));
-      const m = meta[f] || {};
-      return {
-        name: f,
-        displayName: m.title || f,
-        slug: m.slug || null,
-        iconUrl: m.iconUrl || null,
-        enabled: m.enabled !== false,
-        size: (stats.size / (1024 * 1024)).toFixed(2) + ' MB',
-      };
+    const st = fs.statSync(jarPath);
+    const stamp = `${st.mtimeMs}:${st.size}`;
+    const hit = pluginInfoCache.get(jarPath);
+    if (hit?.stamp === stamp) return hit.info;
+    const zip = new AdmZip(jarPath);
+    const entry = zip.getEntry('paper-plugin.yml') || zip.getEntry('plugin.yml');
+    const text = entry ? entry.getData().toString('utf8') : '';
+    const field = (key) => (new RegExp(`^${key}:\\s*(.+?)\\s*$`, 'm').exec(text)?.[1] || '').replace(/^(['"])(.*)\1$/, '$2') || null;
+    const info = { name: field('name'), version: field('version') };
+    pluginInfoCache.set(jarPath, { stamp, info });
+    return info;
+  } catch (_) { return { name: null, version: null }; }
+}
+
+// Turn "EBUSY: resource busy…" into something to act on.
+function lockedMessage(err, id, what) {
+  const locked = ['EBUSY', 'EPERM', 'EACCES'].includes(err.code);
+  if (locked && activeProcesses[id]) return `Stop the server first — it has this ${what} open.`;
+  return locked ? `Another program has this ${what} open. Close it and try again.` : err.message;
+}
+
+app.get('/api/servers/:id/plugins', async (req, res) => {
+  const dir = pluginsDirOf(req.params.id);
+  await fs.ensureDir(dir);
+  const meta = await readPluginMeta(dir);
+  const plugins = [];
+  for (const f of (await fs.readdir(dir)).filter(isPluginJar)) {
+    const m = meta[f.replace(/\.disabled$/i, '')] || {};
+    const info = readPluginInfo(path.join(dir, f));
+    let size = 0;
+    try { size = (await fs.stat(path.join(dir, f))).size; } catch (_) { continue; }
+    plugins.push({
+      name: f,
+      displayName: m.title || info.name || f,
+      version: info.version,
+      slug: m.slug || null,
+      iconUrl: m.iconUrl || null,
+      enabled: !/\.disabled$/i.test(f),
+      size: (size / (1024 * 1024)).toFixed(2) + ' MB',
     });
-    res.json(plugins);
-  } catch (error) {
-    res.status(500).json({ error: 'Failed to read plugins' });
   }
+  plugins.sort((a, b) => a.displayName.localeCompare(b.displayName, undefined, { sensitivity: 'base' }));
+  res.json(plugins);
+});
+
+app.post('/api/servers/:id/plugins/:filename/toggle', async (req, res) => {
+  const { id, filename } = req.params;
+  const from = path.join(pluginsDirOf(id), filename);
+  if (!isPluginJar(filename) || !await fs.pathExists(from)) return res.status(404).json({ error: 'Plugin not found' });
+  const newName = /\.disabled$/i.test(filename) ? filename.replace(/\.disabled$/i, '') : `${filename}.disabled`;
+  try { await fs.move(from, path.join(pluginsDirOf(id), newName)); }
+  catch (err) { return res.status(409).json({ error: lockedMessage(err, id, 'plugin') }); }
+  res.json({ newName, enabled: !/\.disabled$/i.test(newName) });
+});
+
+app.delete('/api/servers/:id/plugins/:filename', async (req, res) => {
+  const { id, filename } = req.params;
+  const dir = pluginsDirOf(id);
+  if (!isPluginJar(filename) || !await fs.pathExists(path.join(dir, filename))) return res.status(404).json({ error: 'Plugin not found' });
+  try { await fs.remove(path.join(dir, filename)); }
+  catch (err) { return res.status(409).json({ error: lockedMessage(err, id, 'plugin') }); }
+  const meta = await readPluginMeta(dir);
+  delete meta[filename.replace(/\.disabled$/i, '')];
+  await writePluginMeta(dir, meta).catch(() => {});
+  res.json({ ok: true });
 });
 
 // Toggle mod enabled/disabled
@@ -3269,16 +3189,17 @@ app.post('/api/servers/:id/mods/:modName/toggle', async (req, res) => {
     
     let newName;
     if (modName.endsWith('.disabled')) {
-      newName = modName.replace('.disabled', '');
+      newName = modName.replace(/\.disabled$/, '');
     } else {
       newName = modName + '.disabled';
     }
-    
+
     const newPath = path.join(modsPath, newName);
+    if (await fs.pathExists(newPath)) return res.status(409).json({ error: `"${newName}" already exists — delete one of the two copies.` });
     await fs.rename(currentPath, newPath);
     res.json({ message: 'Mod toggled', newName, enabled: !newName.endsWith('.disabled') });
   } catch (error) {
-    res.status(500).json({ error: 'Failed to toggle mod' });
+    res.status(500).json({ error: lockedMessage(error, id, 'mod') });
   }
 });
 
@@ -3294,7 +3215,7 @@ app.delete('/api/servers/:id/mods/:modName', async (req, res) => {
       res.status(404).json({ error: 'Mod not found' });
     }
   } catch (error) {
-    res.status(500).json({ error: 'Failed to delete mod' });
+    res.status(500).json({ error: lockedMessage(error, id, 'mod') });
   }
 });
 
@@ -3348,6 +3269,7 @@ app.post('/api/servers/:id/mods/clean-client-only', async (req, res) => {
 // Returns { repaired: [...], failed: [...] }.
 app.post('/api/servers/:id/mods/repair-versions', async (req, res) => {
   const { id } = req.params;
+  if (activeProcesses[id]) return res.status(409).json({ error: 'Stop the server before replacing mods.' });
   const serverPath = path.join(INSTANCES_DIR, id);
   const modsPath = path.join(serverPath, 'mods');
   try {
@@ -3404,16 +3326,16 @@ app.post('/api/servers/:id/mods/repair-versions', async (req, res) => {
           continue;
         }
 
-        const dlRes = await fetch(file.url, { headers: MODRINTH_HEADERS });
-        if (!dlRes.ok) { failed.push({ filename: f, reason: `Download failed (${dlRes.status})` }); continue; }
-        const buf = Buffer.from(await dlRes.arrayBuffer());
-
-        // Remove the broken jar (preserving disabled state by carrying it over to the
-        // replacement) and write the new one. Drop the old metadata key so we re-enrich
-        // the new filename on next GET.
+        // The replacement is downloaded and verified before the old jar moves,
+        // and the old one is kept in the update backup rather than deleted.
+        // A disabled jar stays disabled.
         const newFilename = f.endsWith('.disabled') ? file.filename + '.disabled' : file.filename;
-        await fs.remove(path.join(modsPath, f));
-        await fs.writeFile(path.join(modsPath, newFilename), buf);
+        const staging = path.join(modsPath, `.${newFilename}.minedash-tmp`);
+        await modrinthResolve.downloadVersionFile(file, staging, { headers: MODRINTH_HEADERS });
+        await modCompat.replaceWithBackup({
+          modsDir: modsPath, backupDir: path.join(serverPath, '.minedash-update-backup'),
+          oldName: f, newName: newFilename, newJarPath: staging,
+        });
         delete meta[baseKey];
         meta[file.filename] = {
           iconUrl: m.iconUrl || null,
@@ -3852,25 +3774,15 @@ app.get('/api/servers/:id/backups', async (req, res) => {
 
 // Toggle pin (protect from auto-cleanup pruning)
 app.post('/api/servers/:id/backups/:backupName/pin', async (req, res) => {
-  try {
-    const { id, backupName } = req.params;
-    const { pinned } = req.body;
-    const servers = await getServers();
-    const idx = servers.findIndex(s => s.id === id);
-    if (idx === -1) return res.status(404).json({ error: 'Server not found' });
-
-    const backupPath = path.join(BACKUPS_DIR, id, backupName);
-    if (!await fs.pathExists(backupPath)) return res.status(404).json({ error: 'Backup not found' });
-
-    const current = new Set(servers[idx].pinnedBackups || []);
-    if (pinned) current.add(backupName); else current.delete(backupName);
-    servers[idx].pinnedBackups = [...current];
-    await saveServers(servers);
-    io.emit('server_updated', servers[idx]);
-    res.json({ pinned: !!pinned });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+  const { id, backupName } = req.params;
+  const pinned = !!req.body?.pinned;
+  if (!await fs.pathExists(path.join(BACKUPS_DIR, id, backupName))) return res.status(404).json({ error: 'Backup not found' });
+  await updateServer(id, (s) => {
+    const names = new Set(s.pinnedBackups || []);
+    if (pinned) names.add(backupName); else names.delete(backupName);
+    s.pinnedBackups = [...names];
+  });
+  res.json({ pinned });
 });
 
 // Rename a backup file. Keeps pinnedBackups in sync.
@@ -3900,15 +3812,11 @@ app.post('/api/servers/:id/backups/:backupName/rename', async (req, res) => {
     await fs.move(oldPath, newPath);
 
     // Keep pinnedBackups in sync if the renamed file was pinned
-    const servers = await getServers();
-    const idx = servers.findIndex(s => s.id === id);
-    if (idx !== -1) {
-      const pinned = servers[idx].pinnedBackups || [];
-      if (pinned.includes(backupName)) {
-        servers[idx].pinnedBackups = pinned.map(n => n === backupName ? safe : n);
-        await saveServers(servers);
-        io.emit('server_updated', servers[idx]);
-      }
+    const cfg = (await getServers()).find(s => s.id === id);
+    if (cfg?.pinnedBackups?.includes(backupName)) {
+      await updateServer(id, (s) => {
+        s.pinnedBackups = (s.pinnedBackups || []).map(n => (n === backupName ? safe : n));
+      });
     }
 
     res.json({ name: safe });
@@ -3919,69 +3827,16 @@ app.post('/api/servers/:id/backups/:backupName/rename', async (req, res) => {
 
 app.post('/api/servers/:id/backups', async (req, res) => {
   const { id } = req.params;
-  const serverPath = path.join(INSTANCES_DIR, id);
-  const serverBackupsDir = path.join(BACKUPS_DIR, id);
-
-  if (!fs.existsSync(serverPath)) return res.status(404).json({ error: 'Server not found' });
-
-  await fs.ensureDir(serverBackupsDir);
   const backupName = `backup-${Date.now()}.zip`;
-  const backupPath = path.join(serverBackupsDir, backupName);
-
-  const mcProcess = activeProcesses[id];
-  const isRunning = !!mcProcess;
-
   try {
-    if (isRunning) {
-      // Tell Minecraft to pause auto-saving and flush all pending writes to disk.
-      // This releases write locks on world files so the archiver can read them.
-      mcProcess.stdin.write('save-off\n');
-      mcProcess.stdin.write('save-all flush\n');
-      io.emit(`console_${id}`, `[Backup] Flushing world data before backup...\n`);
-      await new Promise(resolve => setTimeout(resolve, 2500));
-    }
-
-    await new Promise((resolve, reject) => {
-      const output = fs.createWriteStream(backupPath);
-      const archive = archiver('zip', { zlib: { level: 9 } });
-
-      output.on('close', resolve);
-      archive.on('error', reject);
-      archive.on('warning', (err) => { if (err.code !== 'ENOENT') reject(err); });
-
-      archive.pipe(output);
-
-      // Use glob instead of directory() so we can exclude files that the JVM keeps
-      // exclusively locked on Windows regardless of save-off/save-all.
-      // session.lock is a Java FileLock — no other process can open it for reading
-      // while the server is running. It is regenerated automatically on next start
-      // and is not needed for a working restore.
-      archive.glob('**', {
-        cwd: serverPath,
-        dot: true,          // include hidden files (.mod-metadata.json etc.)
-        ignore: [
-          'session.lock',
-          '**/session.lock', // world/session.lock, world/DIM-1/session.lock, etc.
-        ],
-      });
-
-      archive.finalize();
-    });
-
-    if (isRunning) {
-      mcProcess.stdin.write('save-on\n');
-      io.emit(`console_${id}`, `[Backup] Auto-save re-enabled.\n`);
-    }
-
-    io.emit(`console_${id}`, `\n[Backup] Successfully created ${backupName}\n`);
-    res.json({ message: 'Backup created', name: backupName });
+    await createBackup(id, backupName, 9);
   } catch (err) {
     console.error('Backup failed:', err);
-    // Always re-enable saving even on failure
-    if (isRunning) mcProcess.stdin.write('save-on\n');
-    await fs.remove(backupPath).catch(() => {});
-    res.status(500).json({ error: `Failed to create backup: ${err.message}` });
+    const full = err.code === 'ENOSPC' ? 'the drive is full' : err.message;
+    throw err.status ? err : httpError(500, `Failed to create backup: ${full}`);
   }
+  serverLog(id, `\n[Backup] Successfully created ${backupName}\n`);
+  res.json({ message: 'Backup created', name: backupName });
 });
 
 app.delete('/api/servers/:id/backups/:backupName', async (req, res) => {
@@ -4004,19 +3859,10 @@ app.delete('/api/servers/:id/backups/:backupName', async (req, res) => {
 app.get('/api/servers/:id/backups/:backupName/download', async (req, res) => {
   const { id, backupName } = req.params;
   const backupPath = path.join(BACKUPS_DIR, id, backupName);
-
-  try {
-    if (await fs.pathExists(backupPath)) {
-      res.setHeader('Content-Disposition', `attachment; filename="${backupName}"`);
-      res.setHeader('Content-Type', 'application/zip');
-      const readStream = fs.createReadStream(backupPath);
-      readStream.pipe(res);
-    } else {
-      res.status(404).json({ error: 'Backup not found' });
-    }
-  } catch (error) {
-    res.status(500).json({ error: 'Failed to download backup' });
-  }
+  if (!await fs.pathExists(backupPath)) return res.status(404).json({ error: 'Backup not found' });
+  // res.download handles non-ASCII names and read errors; `allow` because the
+  // data folder itself may sit under a dot-folder.
+  res.download(backupPath, backupName, { dotfiles: 'allow' });
 });
 
 // Backup Restore Endpoint
@@ -4024,65 +3870,54 @@ app.post('/api/servers/:id/backups/:backupName/restore', async (req, res) => {
   const { id, backupName } = req.params;
   const backupPath = path.join(BACKUPS_DIR, id, backupName);
   const serverPath = path.join(INSTANCES_DIR, id);
-  
+  if (!await fs.pathExists(backupPath)) return res.status(404).json({ error: 'Backup not found' });
+  if (busyServers.has(id)) return res.status(409).json({ error: `This server is ${busyServers.get(id)}.` });
+  if (startingServers.has(id)) return res.status(409).json({ error: 'This server is starting. Try again in a moment.' });
+
+  const tmpDir = `${serverPath}_restore_tmp`;
+  const oldDir = `${serverPath}_restore_old`;
+  busyServers.set(id, 'being restored from a backup');
+  let wasRunning = false;
   try {
-    if (!await fs.pathExists(backupPath)) {
-      return res.status(404).json({ error: 'Backup not found' });
+    wasRunning = !!activeProcesses[id];
+    // Never touch the files of a server that's still up.
+    if (!await stopAndWait(id, 60000)) {
+      throw httpError(409, "The server didn't stop, so nothing was restored. Stop it (or use Force stop) and try again.");
     }
+    serverLog(id, `\n[MineDash] Restoring backup ${backupName}...\n`);
 
-    // Stop server if running
-    const wasRunning = !!activeProcesses[id];
-    if (wasRunning) {
-      activeProcesses[id].stdin.write('stop\n');
-      await new Promise((resolve) => {
-        const check = setInterval(() => {
-          if (!activeProcesses[id]) {
-            clearInterval(check);
-            resolve();
-          }
-        }, 500);
-        setTimeout(() => { clearInterval(check); resolve(); }, 30000);
-      });
-    }
-
-    io.emit(`console_${id}`, `\n[MineDash] Restoring backup ${backupName}...\n`);
-
-    // Extract into a temp directory first so the server directory is only
-    // cleared after we know the zip is intact and fully extracted.
-    // If extraction fails the original server directory is left untouched.
-    const tmpDir = serverPath + '_restore_tmp';
-    await fs.remove(tmpDir); // clean up any leftover from a previous failed restore
+    // Extract beside the server first, then swap folders. The current files are
+    // only let go once the restored ones are in place — clearing the folder and
+    // copying into it lost everything when the drive filled up halfway.
+    await removeWithRetry(tmpDir);
     await fs.ensureDir(tmpDir);
-    try {
-      await extract(backupPath, { dir: tmpDir });
-    } catch (extractErr) {
-      await fs.remove(tmpDir).catch(() => {});
-      throw extractErr; // re-throw so the outer catch sends the error response
+    await extract(backupPath, { dir: tmpDir });
+    await removeWithRetry(oldDir);
+    const hadFiles = await fs.pathExists(serverPath);
+    if (hadFiles) await fs.rename(serverPath, oldDir);
+    try { await fs.rename(tmpDir, serverPath); }
+    catch (err) {
+      if (hadFiles) await fs.rename(oldDir, serverPath);
+      throw err;
     }
-
-    // Extraction succeeded — now it is safe to clear and repopulate
-    await fs.emptyDir(serverPath);
-    await fs.copy(tmpDir, serverPath, { overwrite: true });
-    await fs.remove(tmpDir).catch(() => {});
-
-    io.emit(`console_${id}`, `[MineDash] Backup restored successfully!\n`);
-
-    // Restart server if it was running before
-    if (wasRunning) {
-      const servers = await getServers();
-      const config = servers.find(s => s.id === id);
-      if (config) {
-        io.emit(`console_${id}`, `[MineDash] Restarting server...\n`);
-        setTimeout(() => startProcess(id, config, serverPath), 2000);
-      }
-    }
-
-    res.json({ message: 'Backup restored successfully', wasRunning });
+    removeWithRetry(oldDir).catch(() => {}); // cleaned up at the next start otherwise
+    serverLog(id, `[MineDash] Backup restored successfully!\n`);
+    io.emit('server_worlds_changed', { serverId: id, reason: 'restore' });
   } catch (error) {
     console.error('Restore failed:', error);
-    io.emit(`console_${id}`, `[MineDash] Restore failed: ${error.message}\n`);
-    res.status(500).json({ error: 'Failed to restore backup' });
+    await fs.remove(tmpDir).catch(() => {});
+    serverLog(id, `[MineDash] Restore failed: ${error.message}\n`);
+    if (error.status) throw error;
+    const why = ['EPERM', 'EBUSY', 'EACCES'].includes(error.code)
+      ? "another program has the server's folder open. Close it (Explorer, an editor) and try again"
+      : error.code === 'ENOSPC' ? 'the drive is full' : error.message;
+    throw httpError(500, `Couldn't restore the backup: ${why}. Your server's current files weren't changed.`);
+  } finally {
+    busyServers.delete(id);
   }
+
+  if (wasRunning) launchServer(id).catch(err => serverLog(id, `[MineDash] Couldn't restart: ${err.message}\n`));
+  res.json({ message: 'Backup restored successfully', wasRunning });
 });
 
 // Network Info Endpoint (for Radmin VPN / LAN hosting)
@@ -4097,7 +3932,8 @@ app.get('/api/network', (req, res) => {
           name: name,
           ip: addr.address,
           netmask: addr.netmask,
-          isRadmin: name.toLowerCase().includes('radmin') || name.toLowerCase().includes('vpn'),
+          // Not any "VPN": NordVPN's address was offered to friends as Radmin's.
+          isRadmin: name.toLowerCase().includes('radmin'),
           isHamachi: name.toLowerCase().includes('hamachi'),
         });
       }
@@ -4175,7 +4011,9 @@ app.get('/api/servers/:id/properties', async (req, res) => {
       line = line.trim();
       if (line && !line.startsWith('#')) {
         const [k, ...v] = line.split('=');
-        props[k] = v.join('=');
+        // Show "§" and "é" as themselves, not as the \u00A7 Minecraft writes.
+        // Other escapes (minecraft\:normal) stay as they are in the file.
+        props[k.trim()] = v.join('=').trimStart().replace(/\\u([0-9a-f]{4})/gi, (_, h) => String.fromCharCode(parseInt(h, 16)));
       }
     });
     res.json(props);
@@ -4186,10 +4024,17 @@ app.get('/api/servers/:id/properties', async (req, res) => {
 
 app.put('/api/servers/:id/properties', async (req, res) => {
   const { id } = req.params;
-  const newProps = req.body;
+  // Values are escaped to ASCII: Minecraft before 1.20.2 reads this file as
+  // Latin-1, which turned a UTF-8 "§6Hello" MOTD into "Â§6Hello". \uXXXX reads
+  // the same on every version. A newline would start a new property.
+  const newProps = {};
+  for (const [k, v] of Object.entries(req.body && typeof req.body === 'object' ? req.body : {})) {
+    if (!/^[\w.-]+$/.test(k)) continue;
+    newProps[k] = String(v ?? '').replace(/[\r\n]+/g, ' ')
+      .replace(/[^\x20-\x7e]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  }
   const propPath = path.join(INSTANCES_DIR, id, 'server.properties');
   try {
-    let props = {};
     let content = '';
     if (fs.existsSync(propPath)) {
       content = await fs.readFile(propPath, 'utf8');
@@ -4201,7 +4046,7 @@ app.put('/api/servers/:id/properties', async (req, res) => {
     for (let line of lines) {
       const trimmed = line.trim();
       if (trimmed && !trimmed.startsWith('#')) {
-        const key = trimmed.split('=')[0];
+        const key = trimmed.split('=')[0].trim();
         existingKeys.add(key);
         if (newProps[key] !== undefined) {
           outputLines.push(`${key}=${newProps[key]}`);
@@ -4219,7 +4064,10 @@ app.put('/api/servers/:id/properties', async (req, res) => {
       }
     }
 
-    await fs.writeFile(propPath, outputLines.join('\n'));
+    // Temp-then-rename: a half-written server.properties is a server that
+    // starts on defaults, with a new world.
+    await fs.outputFile(`${propPath}.tmp`, outputLines.join('\n'));
+    await fs.move(`${propPath}.tmp`, propPath, { overwrite: true });
     res.json({ message: 'Properties updated' });
   } catch (err) {
     res.status(500).json({ error: 'Failed to write properties' });
@@ -4229,77 +4077,63 @@ app.put('/api/servers/:id/properties', async (req, res) => {
 // Regenerate world — deletes world folders and optionally sets a new seed
 app.post('/api/servers/:id/regenerate-world', async (req, res) => {
   const { id } = req.params;
-  const { seed } = req.body;
-
-  if (activeProcesses[id]) {
+  const seedValue = String(req.body?.seed ?? '').replace(/[\r\n]/g, '').trim();
+  if (!(await getServers()).some(s => s.id === id)) return res.status(404).json({ error: 'Server not found' });
+  if (serverIsRunning(id)) {
     return res.status(409).json({ error: 'Stop the server before regenerating the world.' });
   }
 
   const serverPath = path.join(INSTANCES_DIR, id);
   const propPath = path.join(serverPath, 'server.properties');
+  // Same reading of level-name as the Worlds tab. An empty value used to match
+  // the next line of the file instead.
+  const levelName = await serverWorlds.readLevelName(serverPath);
+  if (isUnsafeSegment(levelName)) return res.status(400).json({ error: `level-name "${levelName}" isn't a folder MineDash can delete.` });
 
-  // Read level-name from server.properties (default: world)
-  let levelName = 'world';
-  let propsContent = '';
-  let propLines = [];
+  // Delete world folders (vanilla stores all dims in one folder; Bukkit splits
+  // them). A failure is reported — claiming success left the old world in place.
   try {
-    propsContent = await fs.readFile(propPath, 'utf8');
-    propLines = propsContent.split('\n');
-    const match = propsContent.match(/^level-name\s*=\s*(.+)$/m);
-    if (match) levelName = match[1].trim();
-  } catch {}
-
-  // Update level-seed in server.properties (write new value, add line if missing)
-  try {
-    const seedValue = (seed || '').trim();
-    let seedFound = false;
-    const updated = propLines.map(line => {
-      if (line.match(/^level-seed\s*=/)) { seedFound = true; return `level-seed=${seedValue}`; }
-      return line;
-    });
-    if (!seedFound) updated.push(`level-seed=${seedValue}`);
-    await fs.writeFile(propPath, updated.join('\n'));
-  } catch {}
-
-  // Delete world folders (vanilla stores all dims in one folder; Bukkit splits them)
-  const foldersToDelete = [levelName, `${levelName}_nether`, `${levelName}_the_end`];
-  for (const folder of foldersToDelete) {
-    const p = path.join(serverPath, folder);
-    try { if (await fs.pathExists(p)) await fs.remove(p); } catch {}
+    for (const folder of [levelName, `${levelName}_nether`, `${levelName}_the_end`]) {
+      await fs.remove(path.join(serverPath, folder));
+    }
+  } catch (err) {
+    return res.status(500).json({ error: `Couldn't delete the world: ${lockedMessage(err, id, 'world')}` });
   }
+
+  let lines = [];
+  try { lines = (await fs.readFile(propPath, 'utf8')).split(/\r?\n/); } catch (_) { /* never started */ }
+  const at = lines.findIndex(l => /^level-seed\s*=/.test(l));
+  if (at === -1) lines.push(`level-seed=${seedValue}`); else lines[at] = `level-seed=${seedValue}`;
+  await fs.outputFile(propPath, lines.join('\n'));
 
   // Purge BlueMap's rendered tiles + render-state so the new world renders from
   // scratch instead of showing the old world's map. The config (port,
   // accept-download) lives in config/bluemap or plugins/BlueMap and is left intact;
   // the render data + webroot both live under <server>/bluemap/.
-  try {
-    const bluemapData = path.join(serverPath, 'bluemap');
-    if (await fs.pathExists(bluemapData)) await fs.remove(bluemapData);
-  } catch {}
-
+  await fs.remove(path.join(serverPath, 'bluemap')).catch(() => {});
+  io.emit('server_worlds_changed', { serverId: id, reason: 'regenerate' });
   res.json({ success: true });
 });
 
 // General Settings Endpoint
 app.put('/api/servers/:id/general', async (req, res) => {
   const { id } = req.params;
-  const { name, customUrl, minRam, maxRam, elybySkins } = req.body;
-  const servers = await getServers();
-  const index = servers.findIndex(s => s.id === id);
-  if (index === -1) return res.status(404).json({ error: 'Server not found' });
-
-  if (name) servers[index].name = name;
-  if (customUrl !== undefined) servers[index].customUrl = customUrl;
-  if (minRam) servers[index].minRam = minRam;
-  if (maxRam) servers[index].maxRam = maxRam;
+  const { customUrl, minRam, maxRam, elybySkins } = req.body || {};
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  // Reaches the JVM command line as -Xmx<value>.
+  for (const ram of [minRam, maxRam]) {
+    if (ram && !/^\d{1,6}[GgMm]$/.test(ram)) return res.status(400).json({ error: 'Invalid memory size' });
+  }
+  const cfg = await updateServer(id, (s, servers) => {
+    if (name) { assertNameFree(servers, name, id); s.name = name; }
+    if (customUrl !== undefined) s.customUrl = customUrl;
+    if (minRam) s.minRam = minRam;
+    if (maxRam) s.maxRam = maxRam;
+    // Server-side Ely.by skins toggle (applied on next start via authlib-injector).
+    if (typeof elybySkins === 'boolean') s.elybySkins = elybySkins;
+  });
   // Forge/NeoForge read the heap from user_jvm_args.txt, not our spawn args.
-  if (minRam || maxRam) applyServerRamToJvmArgs(path.join(INSTANCES_DIR, id), servers[index].minRam, servers[index].maxRam);
-  // Server-side Ely.by skins toggle (applied on next start via authlib-injector).
-  if (typeof elybySkins === 'boolean') servers[index].elybySkins = elybySkins;
-
-  await saveServers(servers);
-  const emitData = { ...servers[index], status: activeProcesses[id] ? 'online' : 'offline' };
-  io.emit('server_updated', emitData);
+  if (minRam || maxRam) applyServerRamToJvmArgs(path.join(INSTANCES_DIR, id), cfg.minRam, cfg.maxRam);
   res.json({ message: 'Settings updated' });
 });
 
@@ -4310,7 +4144,7 @@ app.get('/api/servers/:id/icon.png', async (req, res) => {
   
   try {
     if (await fs.pathExists(iconPath)) {
-      res.sendFile(iconPath);
+      res.sendFile(iconPath, { dotfiles: 'allow' });
     } else {
       // Return a default 1x1 transparent PNG to avoid 404 errors
       res.status(404).end();
@@ -4330,6 +4164,8 @@ app.post('/api/servers/:id/icon', upload.single('icon'), async (req, res) => {
     await fs.ensureDir(serverPath);
     const destPath = path.join(serverPath, 'server-icon.png');
     await fs.move(req.file.path, destPath, { overwrite: true });
+    // Part of the image URL everywhere it's shown, so the new one appears.
+    await updateServer(id, (s) => { s.iconUpdatedAt = Date.now(); });
     res.json({ message: 'Icon updated successfully' });
   } catch (err) {
     console.error(err);
@@ -4340,6 +4176,14 @@ app.post('/api/servers/:id/icon', upload.single('icon'), async (req, res) => {
 // ─── Modrinth API Proxy ─────────────────────────────────────────
 const MODRINTH_API = 'https://api.modrinth.com/v2';
 const MODRINTH_HEADERS = { 'User-Agent': 'MineDash/1.0 (local server manager)' };
+
+function sendModrinthError(res, status) {
+  res.status(status === 404 ? 404 : 502).json({
+    error: status === 429 ? 'Modrinth is rate-limiting this PC. Wait a minute and try again.'
+      : status === 404 ? 'Not found on Modrinth'
+        : `Modrinth returned an error (${status})`,
+  });
+}
 
 // Search mods on Modrinth
 app.get('/api/modrinth/search', async (req, res) => {
@@ -4375,9 +4219,10 @@ app.get('/api/modrinth/search', async (req, res) => {
     });
 
     const response = await fetch(`${MODRINTH_API}/search?${params}`, { headers: MODRINTH_HEADERS });
-    const data = await response.json();
     connectivity.noteUpstreamSuccess();
-    res.json(data);
+    // Passing an error body on as a 200 left the UI with no `hits` to show.
+    if (!response.ok) return sendModrinthError(res, response.status);
+    res.json(await response.json());
   } catch (error) {
     console.error('Modrinth search error:', error);
     connectivity.noteUpstreamFailure(error);
@@ -4397,9 +4242,9 @@ app.get('/api/modrinth/project/:id/versions', async (req, res) => {
     if (gameVersion) params.set('game_versions', JSON.stringify([gameVersion]));
     if (loader) params.set('loaders', JSON.stringify([loader]));
 
-    const response = await fetch(`${MODRINTH_API}/project/${id}/version?${params}`, { headers: MODRINTH_HEADERS });
-    const data = await response.json();
-    res.json(data);
+    const response = await fetch(`${MODRINTH_API}/project/${encodeURIComponent(id)}/version?${params}`, { headers: MODRINTH_HEADERS });
+    if (!response.ok) return sendModrinthError(res, response.status);
+    res.json(await response.json());
   } catch (error) {
     console.error('Modrinth versions error:', error);
     res.status(500).json({ error: 'Failed to get project versions' });
@@ -4499,7 +4344,16 @@ async function resolveAndInstallDeps(depProjectIds, gameVersion, loader, modsPat
       const dlRes = await fetch(file.url, { headers: MODRINTH_HEADERS });
       if (!dlRes.ok) continue;
       const buffer = Buffer.from(await dlRes.arrayBuffer());
-      await fs.writeFile(path.join(modsPath, file.filename), buffer);
+      // The mod may be here already with no metadata (it came in a modpack, or
+      // was copied in by hand). A second jar of it stops the server starting.
+      const staging = path.join(modsPath, `.${path.basename(file.filename)}.minedash-tmp`);
+      await fs.writeFile(staging, buffer);
+      const { ownIds } = modDeps.readJarModInfo(staging, loader);
+      if (ownIds.length > 0 && modDeps.scanModsDir(modsPath, loader).provided.has(ownIds[0])) {
+        await fs.remove(staging).catch(() => {});
+        continue;
+      }
+      await fs.move(staging, path.join(modsPath, path.basename(file.filename)), { overwrite: true });
 
       // Fetch project info for icon + title
       let iconUrl = null, title = file.filename;
@@ -4627,8 +4481,16 @@ app.post('/api/servers/:serverId/mods/install-modrinth', async (req, res) => {
 
 // ── Datapacks ──────────────────────────────────────────────────────────────────
 
+// Datapacks belong to a world — the one the server loads, which stopped always
+// being "world" once servers could switch worlds.
+async function datapacksDir(serverId) {
+  const serverPath = path.join(INSTANCES_DIR, serverId);
+  const level = await serverWorlds.readLevelName(serverPath);
+  return path.join(serverPath, isUnsafeSegment(level) ? 'world' : level, 'datapacks');
+}
+
 app.get('/api/servers/:serverId/datapacks', async (req, res) => {
-  const datapacksPath = path.join(INSTANCES_DIR, req.params.serverId, 'world', 'datapacks');
+  const datapacksPath = await datapacksDir(req.params.serverId);
   try {
     await fs.ensureDir(datapacksPath);
     const files = await fs.readdir(datapacksPath);
@@ -4654,7 +4516,7 @@ app.post('/api/servers/:serverId/datapacks/install-modrinth', async (req, res) =
   const isJar = filename.toLowerCase().endsWith('.jar');
   const destDir = isJar
     ? path.join(INSTANCES_DIR, req.params.serverId, 'mods')
-    : path.join(INSTANCES_DIR, req.params.serverId, 'world', 'datapacks');
+    : await datapacksDir(req.params.serverId);
   try {
     await fs.ensureDir(destDir);
     const response = await fetch(url, { headers: MODRINTH_HEADERS });
@@ -4667,7 +4529,7 @@ app.post('/api/servers/:serverId/datapacks/install-modrinth', async (req, res) =
 });
 
 app.delete('/api/servers/:serverId/datapacks/:filename', async (req, res) => {
-  const filePath = path.join(INSTANCES_DIR, req.params.serverId, 'world', 'datapacks', req.params.filename);
+  const filePath = path.join(await datapacksDir(req.params.serverId), req.params.filename);
   try {
     await fs.remove(filePath);
     res.json({ success: true });
@@ -4679,12 +4541,8 @@ app.delete('/api/servers/:serverId/datapacks/:filename', async (req, res) => {
 app.post('/api/servers/:serverId/open-folder', async (req, res) => {
   const serverPath = path.join(INSTANCES_DIR, req.params.serverId);
   if (!await fs.pathExists(serverPath)) return res.status(404).json({ error: 'Folder not found' });
-  const cmd = process.platform === 'win32'
-    ? `explorer "${serverPath}"`
-    : process.platform === 'darwin'
-      ? `open "${serverPath}"`
-      : `xdg-open "${serverPath}"`;
-  exec(cmd);
+  const opener = { win32: 'explorer', darwin: 'open' }[process.platform] || 'xdg-open';
+  spawn(opener, [serverPath], { detached: true, stdio: 'ignore' }).on('error', () => {}).unref();
   res.json({ success: true });
 });
 
@@ -4872,83 +4730,39 @@ app.post('/api/servers/:serverId/modpack/install-modrinth', async (req, res) => 
   runServerModpackInstall({ sessionId, serverId, url, filename });
 });
 
-// Shutdown Endpoint
+// Called by Electron before it quits (and before it installs an update). Every
+// running server gets "stop" and time to save its world — ending the backend
+// first killed them mid-game, or left a run.bat server's JVM running with
+// nothing attached to it. Answers straight away; the process exits when done.
+const SHUTDOWN_GRACE_MS = 45000;
+async function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  const ids = Object.keys(activeProcesses);
+  if (ids.length) console.log(`[MineDash] Stopping ${ids.length} server(s) before quitting...`);
+  await Promise.all(ids.map(async (id) => {
+    if (await stopAndWait(id, SHUTDOWN_GRACE_MS)) return;
+    console.warn(`[MineDash] ${id} didn't stop in time — ending it.`);
+    await forceStop(id);
+  }));
+  await Promise.all([...allChildProcesses].map(p => processTree.killTree(p.pid)));
+  process.exit(0);
+}
 app.post('/api/shutdown', (req, res) => {
-  res.json({ message: 'Shutting down...' });
-  setTimeout(() => {
-    const isWin = process.platform === 'win32';
-
-    const killPid = (pid) => {
-      if (!pid) return;
-      try {
-        if (isWin) {
-          // /T kills the full process tree rooted at pid, not just the direct process
-          exec(`taskkill /F /T /PID ${pid}`, () => {});
-        } else {
-          try { process.kill(-pid, 'SIGKILL'); } catch (_) { process.kill(pid, 'SIGKILL'); }
-        }
-      } catch (_) {}
-    };
-
-    // Kill Minecraft server wrapper processes (cmd.exe / sh / java direct)
-    for (const id in activeProcesses) {
-      if (activeProcesses[id]) killPid(activeProcesses[id].pid);
-    }
-
-    // Kill actual JVM processes discovered via process-tree walking
-    for (const id in serverJavaPids) {
-      killPid(serverJavaPids[id]);
-    }
-
-    // Kill any other tracked child processes (installer procs, etc.)
-    for (const proc of allChildProcesses) {
-      if (proc && proc.pid) killPid(proc.pid);
-    }
-
-    // Kill the frontend dev server (Vite on port 5173)
-    if (isWin) {
-      exec('netstat -aon', (err, stdout) => {
-        if (!err && stdout) {
-          for (const line of stdout.split('\n')) {
-            if (line.includes(':5173') && line.includes('LISTENING')) {
-              const pid = line.trim().split(/\s+/).pop();
-              if (/^\d+$/.test(pid)) exec(`taskkill /F /T /PID ${pid}`, () => {});
-            }
-          }
-        }
-      });
-    } else {
-      exec('fuser -k 5173/tcp 2>/dev/null; true', () => {});
-    }
-
-    // Allow signals to propagate, then exit the backend process itself
-    setTimeout(() => process.exit(0), 800);
-  }, 300);
+  res.json({ stopping: Object.keys(activeProcesses).length });
+  shutdown().catch((err) => { console.error('[MineDash] Shutdown failed:', err); process.exit(1); });
 });
+for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => { shutdown().catch(() => process.exit(1)); });
 
-// ─── Hangar API Proxy (Paper plugins) ────────────────────────────────────────
-const HANGAR_API = 'https://hangar.papermc.io/api/v1';
-const HANGAR_HEADERS = { 'User-Agent': 'MineDash/1.0 (local server manager)' };
+// ─── Hangar (Paper plugins) — see paper.js ────────────────────────────────────
 
 // Search plugins on Hangar
 app.get('/api/hangar/search', async (req, res) => {
   try {
     const { query, limit, offset, gameVersion, category } = req.query;
-    const params = new URLSearchParams({
-      query: query || '',
-      limit: limit || '20',
-      offset: offset || '0',
-      sort: 'downloads',
-    });
-    if (gameVersion) {
-      params.set('platform', 'PAPER');
-      params.set('platformVersion', gameVersion);
-    }
-    if (category) params.set('category', category);
-
-    const response = await axios.get(`${HANGAR_API}/projects?${params}`, { headers: HANGAR_HEADERS, timeout: 15000 });
+    const data = await paper.searchPlugins({ query, limit, offset, gameVersion, category });
     connectivity.noteUpstreamSuccess();
-    res.json(response.data);
+    res.json(data);
   } catch (err) {
     console.error('Hangar search error:', err.message);
     connectivity.noteUpstreamFailure(err);
@@ -4962,16 +4776,7 @@ app.get('/api/hangar/search', async (req, res) => {
 // Get versions for a Hangar project
 app.get('/api/hangar/project/:slug/versions', async (req, res) => {
   try {
-    const { slug } = req.params;
-    const { gameVersion } = req.query;
-    const params = new URLSearchParams({ limit: '10', offset: '0' });
-    if (gameVersion) params.set('platformVersion', gameVersion);
-
-    const response = await axios.get(
-      `${HANGAR_API}/projects/${encodeURIComponent(slug)}/versions?${params}`,
-      { headers: HANGAR_HEADERS }
-    );
-    res.json(response.data);
+    res.json(await paper.pluginVersions(req.params.slug, { gameVersion: req.query.gameVersion, limit: 10 }));
   } catch (err) {
     console.error('Hangar versions error:', err.message);
     res.status(500).json({ error: 'Failed to get plugin versions' });
@@ -4979,44 +4784,54 @@ app.get('/api/hangar/project/:slug/versions', async (req, res) => {
 });
 
 // Download and install a plugin from Hangar into the server's plugins/ folder
+// Body: { slug, title?, iconUrl? }. The build is chosen here, for this server's
+// Minecraft version; whatever copy of the plugin is already installed is replaced.
 app.post('/api/servers/:serverId/plugins/install-hangar', async (req, res) => {
   const { serverId } = req.params;
-  const { downloadUrl, filename, title, slug, iconUrl } = req.body;
+  const { slug, title, iconUrl } = req.body || {};
+  if (!slug || typeof slug !== 'string') return res.status(400).json({ error: 'slug is required' });
+  const cfg = (await getServers()).find(s => s.id === serverId);
+  if (!cfg) return res.status(404).json({ error: 'Server not found' });
 
-  if (!downloadUrl || !filename) {
-    return res.status(400).json({ error: 'downloadUrl and filename are required' });
+  let version;
+  try { version = await paper.bestPluginVersion(slug, cfg.version); }
+  catch (err) { connectivity.noteUpstreamFailure(err); throw httpError(502, `Couldn't reach Hangar: ${err.message}`); }
+  if (!version) throw httpError(404, `${title || slug} has no version for Minecraft ${cfg.version}.`);
+  const file = version.downloads?.PAPER;
+  if (!file?.downloadUrl) {
+    // Hosted outside Hangar (EssentialsX is on GitHub): only a page to visit.
+    throw httpError(422, `${title || slug} can't be installed from here — its author hosts the download elsewhere.`, { externalUrl: file?.externalUrl || null });
   }
-  if (isUnsafeSegment(filename)) return res.status(400).json({ error: 'Invalid filename' });
 
-  const servers = await getServers();
-  const serverConfig = servers.find(s => s.id === serverId);
-  if (!serverConfig) return res.status(404).json({ error: 'Server not found' });
-
-  const pluginsPath = path.join(INSTANCES_DIR, serverId, 'plugins');
-  await fs.ensureDir(pluginsPath);
-
+  const dir = pluginsDirOf(serverId);
+  await fs.ensureDir(dir);
+  const filename = path.basename(file.fileInfo?.name || `${slug}-${version.name}.jar`).replace(/[<>:"/\\|?*]/g, '_');
+  const staging = path.join(dir, `.${filename}.minedash-tmp`);
   try {
-    const response = await axios.get(downloadUrl, {
-      responseType: 'arraybuffer',
-      headers: HANGAR_HEADERS,
-      timeout: 120000,
+    await downloadFile(file.downloadUrl, staging, { headers: paper.HEADERS, sha256: file.fileInfo?.sha256Hash || null });
+    const meta = await readPluginMeta(dir);
+    const incoming = readPluginInfo(staging).name?.toLowerCase();
+    const copies = (await fs.readdir(dir)).filter(isPluginJar).filter((f) => {
+      const base = f.replace(/\.disabled$/i, '');
+      return base === filename || meta[base]?.slug === slug
+        || (incoming && readPluginInfo(path.join(dir, f)).name?.toLowerCase() === incoming);
     });
-    const buffer = Buffer.from(response.data);
-    const destPath = path.join(pluginsPath, filename);
-    await fs.writeFile(destPath, buffer);
-
-    // Store plugin metadata (mirrors the mod metadata system)
-    const metaPath = path.join(pluginsPath, '.minedash-plugins.json');
-    let meta = {};
-    try { meta = await fs.readJson(metaPath); } catch (_) {}
-    meta[filename] = { title: title || filename, slug, iconUrl: iconUrl || null, enabled: true };
-    await fs.writeJson(metaPath, meta, { spaces: 2 });
-
-    console.log(`[MineDash] Installed plugin: ${filename}`);
-    res.json({ message: `Installed ${filename}` });
+    if (copies.length > 0 && activeProcesses[serverId]) {
+      throw httpError(409, 'Stop the server to update a plugin — the running server holds the current one open.');
+    }
+    for (const f of copies) {
+      await fs.remove(path.join(dir, f));
+      delete meta[f.replace(/\.disabled$/i, '')];
+    }
+    await fs.move(staging, path.join(dir, filename), { overwrite: true });
+    meta[filename] = { title: title || slug, slug, iconUrl: iconUrl || null, enabled: true };
+    await writePluginMeta(dir, meta);
+    res.json({ message: `Installed ${filename}`, filename, versionName: version.name, replaced: copies });
   } catch (err) {
+    await fs.remove(staging).catch(() => {});
+    if (err.status && err.extra) throw err;
     console.error('Plugin install error:', err.message);
-    res.status(500).json({ error: `Failed to install plugin: ${err.message}` });
+    throw httpError(500, `Failed to install plugin: ${err.message}`);
   }
 });
 
@@ -5093,9 +4908,11 @@ async function installBlueMap(serverConfig, serverPath) {
   const destPath = path.join(destDir, file.filename);
 
   if (!await fs.pathExists(destPath)) {
-    const dlRes = await fetch(file.url, { headers: MODRINTH_HEADERS });
-    if (!dlRes.ok) throw new Error('Failed to download BlueMap.');
-    await fs.writeFile(destPath, Buffer.from(await dlRes.arrayBuffer()));
+    await downloadFile(file.url, destPath, { headers: MODRINTH_HEADERS, sha1: file.hashes?.sha1 || null });
+  }
+  // Enabling again after an update: two BlueMaps don't load side by side.
+  for (const f of await fs.readdir(destDir)) {
+    if (/^bluemap-.*\.jar$/i.test(f) && f !== file.filename) await fs.remove(path.join(destDir, f)).catch(() => {});
   }
 
   // Record metadata so the jar is identified in the existing Mods/Plugins tab.
@@ -5194,10 +5011,7 @@ app.post('/api/servers/:id/map/enable', async (req, res) => {
     if (!port) port = await pickBlueMapPort(servers, id);
     await writeBlueMapConfig(serverPath, cfg.type, port);
 
-    servers[idx].bluemapEnabled = true;
-    servers[idx].bluemapPort = port;
-    await saveServers(servers);
-    io.emit('server_updated', servers[idx]);
+    await updateServer(id, (s) => { s.bluemapEnabled = true; s.bluemapPort = port; });
 
     res.json({ success: true, port, installed: installed.filename, needsRestart: !!activeProcesses[id] });
   } catch (err) {
@@ -5215,17 +5029,17 @@ app.post('/api/servers/:id/map/disable', async (req, res) => {
 
     const target = bluemapTargetFor(servers[idx].type);
     if (target) {
+      const dir = path.join(INSTANCES_DIR, id, target.dir);
       try {
-        const dir = path.join(INSTANCES_DIR, id, target.dir);
-        for (const f of await fs.readdir(dir)) {
+        for (const f of await fs.readdir(dir).catch(() => [])) {
           if (/^bluemap.*\.jar$/i.test(f)) await fs.remove(path.join(dir, f));
         }
-      } catch (_) {}
+      } catch (err) {
+        return res.status(409).json({ error: lockedMessage(err, id, 'mod') });
+      }
     }
 
-    servers[idx].bluemapEnabled = false;
-    await saveServers(servers);
-    io.emit('server_updated', servers[idx]);
+    await updateServer(id, (s) => { s.bluemapEnabled = false; });
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -5236,33 +5050,32 @@ app.post('/api/servers/:id/map/disable', async (req, res) => {
 // ─── Update server config (autoBackup, backupIntervalHours, keepLastNBackups, usePlayit) ─
 // Piggyback on the existing general settings endpoint pattern
 app.patch('/api/servers/:id/backup-settings', async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { autoBackup, backupIntervalHours, keepLastNBackups } = req.body;
+  const { id } = req.params;
+  const { autoBackup, backupIntervalHours, keepLastNBackups } = req.body || {};
+  const hours = Number(backupIntervalHours);
+  const keep = Number(keepLastNBackups);
+  if (backupIntervalHours !== undefined && !(hours > 0)) return res.status(400).json({ error: 'Invalid backup interval' });
+  if (keepLastNBackups !== undefined && !(keep >= 0)) return res.status(400).json({ error: 'Invalid number of backups to keep' });
 
-    const servers = await getServers();
-    const idx = servers.findIndex(s => s.id === id);
-    if (idx === -1) return res.status(404).json({ error: 'Server not found' });
-
-    if (autoBackup !== undefined) servers[idx].autoBackup = autoBackup;
-    if (backupIntervalHours !== undefined) servers[idx].backupIntervalHours = Number(backupIntervalHours);
-    if (keepLastNBackups !== undefined) servers[idx].keepLastNBackups = Number(keepLastNBackups);
-
-    await saveServers(servers);
-
-    // Restart backup interval if server is running
-    if (activeProcesses[id]) {
-      startAutoBackupInterval(id, servers[idx]);
-    }
-
-    io.emit('server_updated', servers[idx]);
-    res.json(servers[idx]);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+  const cfg = await updateServer(id, (s) => {
+    if (autoBackup !== undefined) s.autoBackup = !!autoBackup;
+    if (backupIntervalHours !== undefined) s.backupIntervalHours = hours;
+    if (keepLastNBackups !== undefined) s.keepLastNBackups = keep;
+  });
+  // Restart backup interval if server is running
+  if (activeProcesses[id] && !activeProcesses[id].placeholder) startAutoBackupInterval(id, cfg);
+  res.json(cfg);
 });
 
 // ─── Scheduled Tasks CRUD ─────────────────────────────────────────────────────
+// Returns what's wrong with a schedule, or null.
+function scheduleError(sch) {
+  if (!Number.isInteger(sch.hour) || sch.hour < 0 || sch.hour > 23) return 'Invalid hour';
+  if (!Number.isInteger(sch.minute) || sch.minute < 0 || sch.minute > 59) return 'Invalid minute';
+  if (sch.days && (!Array.isArray(sch.days) || sch.days.some(d => !Number.isInteger(d) || d < 0 || d > 6))) return 'Invalid days';
+  return null;
+}
+
 app.get('/api/servers/:id/scheduled-tasks', async (req, res) => {
   try {
     const servers = await getServers();
@@ -5275,85 +5088,55 @@ app.get('/api/servers/:id/scheduled-tasks', async (req, res) => {
 });
 
 app.post('/api/servers/:id/scheduled-tasks', async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { name, type, command, schedule, enabled } = req.body || {};
+  const { name, type, command, schedule, enabled } = req.body || {};
+  if (typeof name !== 'string' || !name.trim()) return res.status(400).json({ error: 'Name is required' });
+  if (!['backup', 'restart', 'command'].includes(type)) return res.status(400).json({ error: 'Invalid task type' });
+  if (type === 'command' && !String(command ?? '').trim()) return res.status(400).json({ error: 'Command is required for command tasks' });
+  const sch = schedule || {};
+  const bad = scheduleError(sch);
+  if (bad) return res.status(400).json({ error: bad });
 
-    if (!name || !name.trim()) return res.status(400).json({ error: 'Name is required' });
-    if (!['backup', 'restart', 'command'].includes(type)) return res.status(400).json({ error: 'Invalid task type' });
-    if (type === 'command' && (!command || !command.trim())) return res.status(400).json({ error: 'Command is required for command tasks' });
-    const sch = schedule || {};
-    if (!Number.isInteger(sch.hour) || sch.hour < 0 || sch.hour > 23) return res.status(400).json({ error: 'Invalid hour' });
-    if (!Number.isInteger(sch.minute) || sch.minute < 0 || sch.minute > 59) return res.status(400).json({ error: 'Invalid minute' });
-    if (sch.days && (!Array.isArray(sch.days) || sch.days.some(d => !Number.isInteger(d) || d < 0 || d > 6))) return res.status(400).json({ error: 'Invalid days' });
-
-    const servers = await getServers();
-    const idx = servers.findIndex(s => s.id === id);
-    if (idx === -1) return res.status(404).json({ error: 'Server not found' });
-
-    const newTask = {
-      id: 'task-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8),
-      name: name.trim(),
-      type,
-      command: type === 'command' ? command.trim() : undefined,
-      schedule: { days: sch.days || [], hour: sch.hour, minute: sch.minute },
-      enabled: enabled !== false,
-    };
-    servers[idx].scheduledTasks = [...(servers[idx].scheduledTasks || []), newTask];
-    await saveServers(servers);
-    io.emit('server_updated', servers[idx]);
-    res.json(newTask);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+  const newTask = {
+    id: 'task-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8),
+    name: name.trim(),
+    type,
+    command: type === 'command' ? String(command).trim() : undefined,
+    schedule: { days: sch.days || [], hour: sch.hour, minute: sch.minute },
+    enabled: enabled !== false,
+  };
+  await updateServer(req.params.id, (s) => { s.scheduledTasks = [...(s.scheduledTasks || []), newTask]; });
+  res.json(newTask);
 });
 
 app.patch('/api/servers/:id/scheduled-tasks/:taskId', async (req, res) => {
-  try {
-    const { id, taskId } = req.params;
-    const servers = await getServers();
-    const idx = servers.findIndex(s => s.id === id);
-    if (idx === -1) return res.status(404).json({ error: 'Server not found' });
-    const tasks = servers[idx].scheduledTasks || [];
-    const tIdx = tasks.findIndex(t => t.id === taskId);
-    if (tIdx === -1) return res.status(404).json({ error: 'Task not found' });
-
-    const patch = req.body || {};
-    const updated = { ...tasks[tIdx] };
-    if (patch.name !== undefined) updated.name = String(patch.name).trim();
-    if (patch.enabled !== undefined) updated.enabled = !!patch.enabled;
-    if (patch.command !== undefined) updated.command = String(patch.command);
+  const patch = req.body || {};
+  let updated;
+  await updateServer(req.params.id, (s) => {
+    const task = (s.scheduledTasks || []).find(t => t.id === req.params.taskId);
+    if (!task) throw httpError(404, 'Task not found');
+    if (patch.name !== undefined && !String(patch.name).trim()) throw httpError(400, 'Name is required');
+    if (patch.command !== undefined && task.type === 'command' && !String(patch.command).trim()) throw httpError(400, 'Command is required for command tasks');
     if (patch.schedule !== undefined) {
-      const sch = patch.schedule;
-      if (Number.isInteger(sch.hour)) updated.schedule.hour = sch.hour;
-      if (Number.isInteger(sch.minute)) updated.schedule.minute = sch.minute;
-      if (Array.isArray(sch.days)) updated.schedule.days = sch.days;
+      const sch = { ...task.schedule, ...patch.schedule };
+      const bad = scheduleError(sch);
+      if (bad) throw httpError(400, bad);
+      task.schedule = { days: sch.days || [], hour: sch.hour, minute: sch.minute };
     }
-    tasks[tIdx] = updated;
-    servers[idx].scheduledTasks = tasks;
-    await saveServers(servers);
-    io.emit('server_updated', servers[idx]);
-    res.json(updated);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+    if (patch.name !== undefined) task.name = String(patch.name).trim();
+    if (patch.enabled !== undefined) task.enabled = !!patch.enabled;
+    if (patch.command !== undefined) task.command = String(patch.command).trim();
+    updated = task;
+  });
+  res.json(updated);
 });
 
 app.delete('/api/servers/:id/scheduled-tasks/:taskId', async (req, res) => {
-  try {
-    const { id, taskId } = req.params;
-    const servers = await getServers();
-    const idx = servers.findIndex(s => s.id === id);
-    if (idx === -1) return res.status(404).json({ error: 'Server not found' });
-    const before = (servers[idx].scheduledTasks || []).length;
-    servers[idx].scheduledTasks = (servers[idx].scheduledTasks || []).filter(t => t.id !== taskId);
-    if (servers[idx].scheduledTasks.length === before) return res.status(404).json({ error: 'Task not found' });
-    await saveServers(servers);
-    io.emit('server_updated', servers[idx]);
-    res.json({ ok: true });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+  await updateServer(req.params.id, (s) => {
+    const left = (s.scheduledTasks || []).filter(t => t.id !== req.params.taskId);
+    if (left.length === (s.scheduledTasks || []).length) throw httpError(404, 'Task not found');
+    s.scheduledTasks = left;
+  });
+  res.json({ ok: true });
 });
 
 // ─── Storage location (Settings → Storage) ─────────────────────────────────────
@@ -5431,8 +5214,11 @@ app.post('/api/storage-location', async (req, res) => {
   if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
     return res.status(400).json({ error: 'The new location cannot be inside the current data folder.' });
   }
-  if (Object.keys(activeProcesses).length > 0) {
+  if (Object.keys(activeProcesses).length > 0 || startingServers.size > 0) {
     return res.status(400).json({ error: 'Stop all running servers before moving the data folder.' });
+  }
+  if (busyServers.size > 0 || backupsRunning.size > 0) {
+    return res.status(400).json({ error: 'A backup, restore or clone is still running. Wait for it to finish first.' });
   }
   // `launcher` is declared below — fine at request time, the module is loaded
   // long before any request can hit this route.
@@ -5483,34 +5269,60 @@ app.post('/api/storage-location', async (req, res) => {
   }
 
   storageMigrationActive = true;
+  // From here this process must not write the stores: anything it saved would
+  // land in the folder being left behind.
+  storageFrozen = true;
   res.json({ ok: true, started: true, items: toMove.length });
 
   const emitMig = (event, data = {}) => io.emit('storage_migration', { event, ...data });
-  const moved = [];
+  // On one drive a move is a rename. Across drives everything is copied first
+  // and the originals are deleted only after the new location is in effect, so
+  // a full disk or a pulled cable halfway leaves the original complete. (This
+  // used to move item by item and move back on failure — but the backend had
+  // by then written an empty servers.json in the old place, which blocked
+  // servers.json from being moved back.)
+  const renamed = [];
+  const copied = [];
   try {
     for (let i = 0; i < toMove.length; i++) {
       const item = toMove[i];
+      const from = path.join(DATA_DIR, item);
+      const to = path.join(target, item);
       emitMig('progress', { item, index: i, total: toMove.length });
-      // fs-extra's move falls back to copy+delete across drives, which is the
-      // common case here (C: → another disk). Can take a while for big packs.
-      await fs.move(path.join(DATA_DIR, item), path.join(target, item));
-      moved.push(item);
+      if (copied.length === 0) {
+        try { await fs.rename(from, to); renamed.push(item); continue; }
+        catch (err) { if (err.code !== 'EXDEV') throw err; }
+      }
+      copied.push(item);
+      await fs.copy(from, to);
     }
     if (target === path.resolve(DEFAULT_DATA_DIR)) {
       await fs.remove(STORAGE_POINTER_FILE);
     } else {
-      await fs.writeJson(STORAGE_POINTER_FILE, { dataDir: target }, { spaces: 2 });
+      await writeJsonAtomic(STORAGE_POINTER_FILE, { dataDir: target });
     }
-    emitMig('done', { dataDir: target });
   } catch (err) {
     console.error('[MineDash] Storage move failed:', err);
-    // Best-effort rollback so the app still finds its data where it expects.
-    for (const item of moved.reverse()) {
-      try { await fs.move(path.join(target, item), path.join(DATA_DIR, item)); } catch {}
+    for (const item of copied) await fs.remove(path.join(target, item)).catch(() => {});
+    const stuck = [];
+    for (const item of renamed.reverse()) {
+      try { await fs.move(path.join(target, item), path.join(DATA_DIR, item), { overwrite: true }); }
+      catch { stuck.push(item); }
     }
-    emitMig('error', { message: err.message });
+    storageFrozen = false;
+    storageMigrationActive = false;
+    const why = err.code === 'ENOSPC' ? 'That drive is full' : err.message;
+    emitMig('error', {
+      message: stuck.length
+        ? `${why}. ${stuck.join(', ')} could not be moved back from ${target} — move it by hand before restarting MineDash.`
+        : `${why}. Your data was left where it was.`,
+    });
+    return;
   }
+  // The move is done; leftovers in the old folder only cost space.
+  for (const item of copied) await fs.remove(path.join(DATA_DIR, item)).catch(() => {});
   storageMigrationActive = false;
+  emitMig('done', { dataDir: target });
 });
 
 // ─── Launcher (Microsoft + offline accounts, mod sync, game launch) ────────────
@@ -5541,7 +5353,10 @@ connect.register(app);
 // added to this file because it is already 5k lines, and because the world
 // module carries real logic (the vanilla ⇄ Bukkit dimension-layout conversion
 // that makes a downloaded map work on the server you put it on).
-const serverIsRunning = (serverId) => !!activeProcesses[serverId];
+// "Its files are in use" — running, about to be, or being worked on.
+function serverIsRunning(serverId) {
+  return !!activeProcesses[serverId] || startingServers.has(serverId) || busyServers.has(serverId);
+}
 
 const serverWorlds = require('./server-worlds');
 // Uploads land in MineDash's own data dir (same volume as instances/), never
@@ -5563,8 +5378,9 @@ serverFiles.register(app);
 // just tears the socket down rather than trying to write a second time.
 app.use((err, req, res, next) => {
   if (res.headersSent) return next(err);
-  console.error('[backend] route error:', err);
-  res.status(500).json({ error: (err && err.message) || 'Internal error' });
+  const status = err?.status >= 400 && err.status < 600 ? err.status : 500;
+  if (status >= 500) console.error('[backend] route error:', err);
+  res.status(status).json({ ...err?.extra, error: (err && err.message) || 'Internal error' });
 });
 
 // Warm the authlib-injector JAR at boot so server-side Ely.by-skin injection
@@ -5588,6 +5404,10 @@ const PORT = Number(process.env.MINEDASH_PORT) || 3001;
 // the machine goes offline or comes back.
 connectivity.init((event, payload) => io.emit(event, payload));
 
+server.on('error', (err) => {
+  console.error('[backend] could not listen:', err.message);
+  process.exit(err.code === 'EADDRINUSE' ? 98 : 1); // 98: see PORT_IN_USE_EXIT_CODE in electron/main.js
+});
 server.listen(PORT, '127.0.0.1', () => {
   console.log(`Backend running on http://127.0.0.1:${PORT}`);
 });

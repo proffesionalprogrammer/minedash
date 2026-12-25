@@ -48,6 +48,12 @@ function parseMissingModIds(logText) {
   const fabricAnyVersion = /requires\s+any\s+version\s+of\s+([a-z][a-z0-9_-]*),\s+which\s+is\s+missing/gi;
   while ((m = fabricAnyVersion.exec(clean)) !== null) missing.add(m[1].toLowerCase());
 
+  // Fabric, current wording: "requires version 0.100.0 or later of fabric-api,
+  // which is missing!" / "requires any 0.8.x version of mod 'Sodium' (sodium),
+  // which is missing!" — the ID in parentheses wins over the display name.
+  const fabricVersioned = /requires\s+(?:any\s+[^\n]*?version|version\s+[^\n]*?)\s+of\s+(?:mod\s+'[^'\n]*'\s+\()?([a-z][a-z0-9_-]*)\)?,\s+which\s+is\s+missing/gi;
+  while ((m = fabricVersioned.exec(clean)) !== null) missing.add(m[1].toLowerCase());
+
   // Filter out tokens that are clearly not mod IDs
   // NOTE: 'fabric' is intentionally kept — on Fabric servers it means Fabric API (a real mod), not the loader
   for (const skip of ['minecraft', 'forge', 'neoforge', 'above', 'or', 'and', 'the', 'a', 'is', 'not', 'null', 'unknown']) {
@@ -63,8 +69,13 @@ function parseMissingModIds(logText) {
 // ModResolutionException ("Some of your mods are incompatible with the game or
 // each other!") is what a declared `breaks` or a wrong dependency version
 // produces — the Sodium/Iris case — and mod-compat.repairMods handles those.
+const NEOFORGE_MOD_CONFLICT = String.raw`Mod \S+ is incompatible with \S+|Mod \S+ requires \S+ \S+ or above`;
+const DEPENDENCY_CRASH = String.raw`Missing or unsupported mandatory dep|LoadingFailedException|Actual version:\s*'\[MISSING\]'|Incompatible mods found|Some of your mods are incompatible|Mod resolution failed|Incompatibilities between mods|${NEOFORGE_MOD_CONFLICT}`;
+const DEPENDENCY_CRASH_RE = new RegExp(DEPENDENCY_CRASH, 'i');
+const ERROR_SECTION_RE = new RegExp(`Immediate reason|${DEPENDENCY_CRASH}`, 'i');
+
 function hasDependencyCrash(logText) {
-  return /Missing or unsupported mandatory dep|LoadingFailedException|Actual version:\s*'\[MISSING\]'|Incompatible mods found|Some of your mods are incompatible|Mod resolution failed|Incompatibilities between mods|Mod S+ is incompatible with S+|Mod S+ requires S+ S+ or above/i.test(logText);
+  return DEPENDENCY_CRASH_RE.test(stripMcCodes(String(logText || '')));
 }
 
 // The loader's own error report from a dependency crash — from the first
@@ -74,7 +85,7 @@ function hasDependencyCrash(logText) {
 // Fabric prints its "Immediate reason" lines before "Incompatible mods found!".
 function loaderErrorSection(logText) {
   const tail = stripMcCodes(String(logText || '').slice(-40000));
-  const m = /Immediate reason|Missing or unsupported mandatory dep|LoadingFailedException|Actual version:\s*'\[MISSING\]'|Incompatible mods found|Some of your mods are incompatible|Mod resolution failed|Incompatibilities between mods|Mod S+ is incompatible with S+|Mod S+ requires S+ S+ or above/i.exec(tail);
+  const m = ERROR_SECTION_RE.exec(tail);
   return m ? tail.slice(m.index) : '';
 }
 

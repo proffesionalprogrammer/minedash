@@ -180,7 +180,9 @@ function encodePropValue(v) {
 async function readLevelName(serverPath) {
   try {
     const raw = await fs.readFile(path.join(serverPath, 'server.properties'), 'utf8');
-    const m = raw.match(/^level-name\s*[=:]\s*(.*)$/m);
+    // [ \t], not \s: with an empty value \s runs on into the next line, and the
+    // world was then "motd=A Minecraft Server".
+    const m = raw.match(/^level-name[ \t]*[=:][ \t]*(.*)$/m);
     if (m) {
       const v = decodePropValue(m[1].trim());
       if (v) return v;
@@ -483,7 +485,7 @@ function register(app) {
     if (!dir) return res.status(400).json({ error: 'Invalid world name' });
     const icon = path.join(dir, 'icon.png');
     if (!await fs.pathExists(icon)) return res.status(404).json({ error: 'No icon' });
-    res.sendFile(icon);
+    res.sendFile(icon, { dotfiles: 'allow' });
   });
 
   // Point level-name at an existing world. This is the whole "switch world"
@@ -696,6 +698,9 @@ function register(app) {
 module.exports = {
   init,
   register,
+  // shared with the launcher's world import
+  findWorldRoot,
+  sanitizeWorldName,
   // exported for tests / reuse
   listWorlds,
   forgetSizes,

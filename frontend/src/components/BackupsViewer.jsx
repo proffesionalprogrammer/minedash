@@ -186,7 +186,7 @@ function BackupsViewer({ serverId, server, onError }) {
   const saveAutoBackupSettings = async (newAutoBackup, newInterval, newKeep) => {
     setSavingSettings(true);
     try {
-      await fetch(`http://localhost:3001/api/servers/${serverId}/backup-settings`, {
+      const res = await fetch(`http://localhost:3001/api/servers/${serverId}/backup-settings`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -195,6 +195,7 @@ function BackupsViewer({ serverId, server, onError }) {
           keepLastNBackups: newKeep,
         }),
       });
+      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'Failed to save the auto-backup settings');
     } catch (err) {
       if (onError) onError(err.message);
     }

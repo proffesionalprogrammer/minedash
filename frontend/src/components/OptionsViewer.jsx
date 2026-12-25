@@ -147,6 +147,23 @@ function SidebarBtn({ active, onClick, icon, label }) {
   );
 }
 
+// Minecraft only shows a server icon that's exactly 64×64 PNG, and ignores any
+// other file without a word. Scale whatever was picked to fit.
+async function toServerIcon(file) {
+  const bmp = await createImageBitmap(file).catch(() => { throw new Error("That file isn't an image MineDash can read."); });
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 64;
+  const ctx = canvas.getContext('2d');
+  // Pixel art scaled up stays crisp; photos scaled down stay smooth.
+  ctx.imageSmoothingEnabled = bmp.width > 64 || bmp.height > 64;
+  ctx.imageSmoothingQuality = 'high';
+  const scale = 64 / Math.max(bmp.width, bmp.height);
+  const w = bmp.width * scale;
+  const h = bmp.height * scale;
+  ctx.drawImage(bmp, (64 - w) / 2, (64 - h) / 2, w, h);
+  return new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+}
+
 const RAM_MIN = 1;
 const RAM_MAX_FALLBACK = 32; // used until the system's real total RAM is fetched
 
@@ -158,7 +175,7 @@ function parseRamGB(val) {
 function GeneralSettings({ server, onError }) {
   const [name, setName] = useState(server.name || '');
   const [loading, setLoading] = useState(false);
-  const [iconPreview, setIconPreview] = useState(`http://localhost:3001/api/servers/${server.id}/icon.png`);
+  const iconPreview = `http://localhost:3001/api/servers/${server.id}/icon.png?t=${server.iconUpdatedAt || 0}`;
   const [ram, setRam] = useState(Math.max(parseRamGB(server.minRam), parseRamGB(server.maxRam)));
   const [elybySkins, setElybySkins] = useState(!!server.elybySkins);
   const [showRegenModal, setShowRegenModal] = useState(false);
@@ -177,7 +194,7 @@ function GeneralSettings({ server, onError }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name, minRam: ram + 'G', maxRam: ram + 'G', elybySkins })
       });
-      if (!res.ok) throw new Error('Failed to save settings');
+      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'Failed to save settings');
     } catch (e) {
       if (onError) onError(e.message);
     }
@@ -186,18 +203,17 @@ function GeneralSettings({ server, onError }) {
 
   const handleIconUpload = async (e) => {
     const file = e.target.files[0];
+    e.target.value = ''; // so picking the same file again counts
     if (!file) return;
-    
-    const formData = new FormData();
-    formData.append('icon', file);
-    
+
     try {
+      const formData = new FormData();
+      formData.append('icon', await toServerIcon(file), 'server-icon.png');
       const res = await fetch(`http://localhost:3001/api/servers/${server.id}/icon`, {
         method: 'POST',
         body: formData
       });
-      if (!res.ok) throw new Error('Failed to upload icon');
-      setIconPreview(URL.createObjectURL(file));
+      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'Failed to upload icon');
     } catch (err) {
       if (onError) onError(err.message);
     }
@@ -222,7 +238,7 @@ function GeneralSettings({ server, onError }) {
         <div className="flex items-center gap-6">
           <div className="w-20 h-20 bg-[var(--c-base)] border border-[var(--c-border)] rounded-xl overflow-hidden flex items-center justify-center">
             {iconPreview ? (
-              <img src={iconPreview} alt="Server Icon" className="w-full h-full object-cover" onError={(e) => e.target.style.display='none'} />
+              <img key={iconPreview} src={iconPreview} alt="Server Icon" className="w-full h-full object-cover" onError={(e) => e.target.style.display='none'} />
             ) : (
               <ImageIcon className="text-[var(--c-text-muted)]" size={32} />
             )}
@@ -231,9 +247,9 @@ function GeneralSettings({ server, onError }) {
             <label className="cursor-pointer bg-[var(--c-base)] hover:bg-[var(--c-border)] border border-[var(--c-border)] text-[var(--c-text-primary)] px-4 py-2.5 rounded-xl text-sm font-bold transition-all inline-flex items-center gap-2">
               <Upload size={16} />
               Upload Image
-              <input type="file" accept="image/png" className="hidden" onChange={handleIconUpload} />
+              <input type="file" accept="image/*" className="hidden" onChange={handleIconUpload} />
             </label>
-            <p className="text-xs text-[var(--c-text-muted)] mt-2">Must be a 64x64 PNG image.</p>
+            <p className="text-xs text-[var(--c-text-muted)] mt-2">Any image — it's resized to the 64×64 PNG Minecraft needs. Shows after a restart.</p>
           </div>
         </div>
       </div>
@@ -410,7 +426,11 @@ function PropertiesSettings({ server, onError }) {
 
   useEffect(() => {
     fetch(`http://localhost:3001/api/servers/${server.id}/properties`)
-      .then(res => res.json())
+      .then(async (res) => {
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to read server.properties');
+        return data;
+      })
       .then(data => {
         setProperties(data);
         setOriginalProperties(data);
@@ -428,21 +448,26 @@ function PropertiesSettings({ server, onError }) {
 
   const hasChanges = JSON.stringify(properties) !== JSON.stringify(originalProperties);
 
+  const online = server.status === 'online';
   const handleSave = async (restart = false) => {
     setSaving(true);
     try {
+      // Only what was edited: the server and the Worlds tab write this file
+      // too, and sending every value back undid their changes.
+      const changed = Object.fromEntries(Object.entries(properties).filter(([k, v]) => v !== originalProperties[k]));
       const res = await fetch(`http://localhost:3001/api/servers/${server.id}/properties`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(properties)
+        body: JSON.stringify(changed)
       });
-      if (!res.ok) throw new Error('Failed to save properties');
+      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'Failed to save properties');
       
       setOriginalProperties(properties);
       
       if (restart) {
-        await fetch(`http://localhost:3001/api/servers/${server.id}/restart`, { method: 'POST' });
-        setToastMessage("Properties saved and server restarted.");
+        const r = await fetch(`http://localhost:3001/api/servers/${server.id}/${online ? 'restart' : 'start'}`, { method: 'POST' });
+        if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `Saved, but the server couldn't be ${online ? 'restarted' : 'started'}`);
+        setToastMessage(`Properties saved. The server is ${online ? 'restarting' : 'starting'}.`);
       } else {
         setToastMessage("Server properties updated. Your server properties were successfully changed.");
       }
@@ -537,7 +562,7 @@ function PropertiesSettings({ server, onError }) {
               disabled={saving}
               className="px-4 py-2 bg-[#00AF5C] hover:bg-[#00964F] text-white rounded-xl text-sm font-bold transition-colors disabled:opacity-50"
             >
-              Save & restart
+              {online ? 'Save & restart' : 'Save & start'}
             </button>
           </div>
         </div>

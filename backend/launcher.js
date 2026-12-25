@@ -9,11 +9,14 @@
 const path = require('path');
 const fs = require('fs-extra');
 const crypto = require('crypto');
-const { Readable } = require('stream');
-const { pipeline } = require('stream/promises');
 const { spawn, exec } = require('child_process');
 const AdmZip = require('adm-zip');
 const zipStream = require('./zip-stream');
+const zlib = require('zlib');
+const { readJson, writeJsonAtomic, createQueue } = require('./json-store');
+const { downloadFile } = require('./download');
+const { identifyBySha1 } = require('./modrinth-identify');
+const { findWorldRoot, sanitizeWorldName } = require('./server-worlds');
 const archiver = require('archiver');
 const multer = require('multer');
 const { PNG } = require('pngjs');
@@ -51,6 +54,7 @@ const modCompat = require('./mod-compat');
 const modrinthResolve = require('./modrinth-resolve');
 const crashFix = require('./crash-fix');
 const { prepareGamePause } = require('./game-window');
+const { killTree } = require('./process-tree');
 
 // ─── CONFIG ─────────────────────────────────────────────────────────
 const AZURE_CLIENT_ID = ''; // ← fill in after registering the Azure app
@@ -121,6 +125,9 @@ let _isCancelled = (launchId) => cancelledLaunches.has(launchId);
 let _clearCancel  = (launchId) => cancelledLaunches.delete(launchId);
 let _trackChild   = () => {};
 let _untrackChild = () => {};
+// Save a refreshed Microsoft token. The parent owns launcher-accounts.json, so
+// the worker hands it over instead of writing its own (older) copy of the file.
+let _persistToken = () => {};
 
 function init(opts) {
   DATA_DIR = opts.DATA_DIR;
@@ -142,6 +149,7 @@ function init(opts) {
   if (opts.clearCancel)  _clearCancel  = opts.clearCancel;
   if (opts.trackChild)   _trackChild   = opts.trackChild;
   if (opts.untrackChild) _untrackChild = opts.untrackChild;
+  if (opts.persistToken) _persistToken = opts.persistToken;
   // Fire-and-forget — migration is idempotent and only writes if it finds dirs
   // missing from the registry. Errors are swallowed so a corrupt FS state can't
   // brick startup.
@@ -190,53 +198,6 @@ function fileSha1(filePath) {
     s.on('end', () => resolve(h.digest('hex')));
     s.on('error', reject);
   });
-}
-
-// Ask Modrinth what project a file belongs to. Returns one of:
-//   { status: 'hit',     hit: {iconUrl, title, projectId} } — found on Modrinth
-//   { status: 'miss'   }                                   — confirmed not there (HTTP 404)
-//   { status: 'retry'  }                                   — transient (429 / 5xx / network) — caller should NOT mark lookedUp
-//
-// Distinguishing these matters because Modrinth rate-limits at 300 req/min/IP.
-// If we marked every failure as `lookedUp: true`, a brief 429 burst would
-// permanently leave a batch of mods iconless until the user manually wiped
-// `.minedash-launcher.json`.
-async function modrinthLookupByHash(sha1) {
-  try {
-    const vr = await fetch(`${MODRINTH_API}/version_file/${sha1}?algorithm=sha1`, {
-      headers: MODRINTH_HEADERS,
-    });
-    if (vr.status === 404) return { status: 'miss' };
-    if (!vr.ok) return { status: 'retry' };
-    const vd = await vr.json();
-    const projectId = vd?.project_id;
-    if (!projectId) return { status: 'miss' };
-    // Pull version-level fields (the exact installed jar) so we can flag
-    // wrong-version / wrong-loader installs without making a second roundtrip.
-    const gameVersions = Array.isArray(vd?.game_versions) ? vd.game_versions : [];
-    const loaders = Array.isArray(vd?.loaders) ? vd.loaders : [];
-    const pr = await fetch(`${MODRINTH_API}/project/${projectId}`, { headers: MODRINTH_HEADERS });
-    if (pr.status === 404) {
-      // The version exists but its project was deleted — odd but treat as a
-      // permanent miss so we don't retry forever.
-      return { status: 'hit', hit: { iconUrl: null, title: null, projectId, gameVersions, loaders } };
-    }
-    if (!pr.ok) return { status: 'retry' };
-    const pd = await pr.json();
-    return {
-      status: 'hit',
-      hit: {
-        iconUrl: pd?.icon_url || null,
-        title: pd?.title || null,
-        projectId,
-        gameVersions,
-        loaders,
-      },
-    };
-  } catch {
-    // Network error — transient, let the caller retry next time.
-    return { status: 'retry' };
-  }
 }
 
 // Pick the best version from a Modrinth /project/{id}/version response.
@@ -292,7 +253,16 @@ async function resolveAndInstallLauncherDeps(depProjectIds, gameVersion, loader,
       const dlRes = await fetch(file.url, { headers: MODRINTH_HEADERS });
       if (!dlRes.ok) continue;
       const buffer = Buffer.from(await dlRes.arrayBuffer());
-      await fs.writeFile(path.join(modsPath, file.filename), buffer);
+      // The mod may be here already with no metadata (it came in a modpack, or
+      // was dropped in by hand). A second jar of it stops the game starting.
+      const staging = path.join(modsPath, `.${path.basename(file.filename)}.minedash-tmp`);
+      await fs.writeFile(staging, buffer);
+      const { ownIds } = modDeps.readJarModInfo(staging, loader, { side: 'client' });
+      if (ownIds.length > 0 && modDeps.scanModsDir(modsPath, loader).provided.has(ownIds[0])) {
+        await fs.remove(staging).catch(() => {});
+        continue;
+      }
+      await fs.move(staging, path.join(modsPath, path.basename(file.filename)), { overwrite: true });
 
       let iconUrl = null;
       let title = file.filename;
@@ -326,75 +296,68 @@ async function resolveAndInstallLauncherDeps(depProjectIds, gameVersion, loader,
   return installed;
 }
 
-// Bounded concurrency lives in concurrency.js (shared with index.js). 4 in
-// flight keeps a 300-mod first-load comfortably under Modrinth's 300
-// req/min/IP cap (each file is 2 requests, so peak throughput is ~8 req/s =
-// 480/min, but real latency keeps it well below).
 const { runWithConcurrency } = require('./concurrency');
 
-// For any launcher-installed file without an iconUrl, hash it and ask Modrinth.
-// Persists results to .minedash-launcher.json so subsequent listings are instant.
-// Hits and confirmed misses (404) are cached with `lookedUp: true`; transient
-// failures (429/5xx/network) are NOT cached, so the next listing retries them.
-// Mutates `meta` in place. Concurrency is bounded so a big modpack doesn't
-// burst-flood Modrinth into a per-IP rate limit.
+// Identify files that have no metadata yet (hash → Modrinth, in bulk — see
+// modrinth-identify.js) and cache the answers in .minedash-launcher.json.
+// Hits and confirmed misses are final (`lookedUp: true`): re-checking misses
+// made every open of a pack full of CurseForge-only mods take 20 seconds. When
+// Modrinth can't be asked nothing is cached, and the next listing tries again.
+// Mutates `meta` in place.
 async function enrichLauncherMeta(dir, files, meta) {
-  const jobs = [];
-  for (const f of files) {
-    const existing = meta[f];
-    // `lookedUp: true` is final. We used to also force a re-enrich whenever
-    // gameVersions was missing — the idea was to backfill older metadata so
-    // the wrong-version banner could fire. But that turned every Modrinth
-    // 'miss' (CurseForge-only mods like FTB Quests, niche libraries, custom
-    // builds) into a permanent re-check: every time the user opened Content
-    // we'd re-SHA1 those files and re-hit Modrinth for a guaranteed 404.
-    // A 200-CurseForge-mod Prominence install made that a 20-second open,
-    // every open. The fix is to trust `lookedUp` regardless of which fields
-    // are present. Users who upgraded from a pre-version-tracking build can
-    // wipe `.minedash-launcher.json` to force a one-off re-enrichment if
-    // they want the wrong-version warnings on old metadata.
-    if (existing && (existing.iconUrl || existing.lookedUp)) continue;
-    jobs.push(async () => {
-      try {
-        const sha1 = await fileSha1(path.join(dir, f));
-        const res = await modrinthLookupByHash(sha1);
-        if (res.status === 'hit') {
-          meta[f] = {
-            ...(existing || {}),
-            iconUrl: res.hit.iconUrl || existing?.iconUrl || null,
-            title:   res.hit.title   || existing?.title   || null,
-            projectId: res.hit.projectId || existing?.projectId || null,
-            gameVersions: res.hit.gameVersions || existing?.gameVersions || [],
-            loaders: res.hit.loaders || existing?.loaders || [],
-            lookedUp: true,
-          };
-        } else if (res.status === 'miss') {
-          meta[f] = { ...(existing || {}), lookedUp: true };
-        }
-        // status === 'retry' → leave meta untouched, try again next listing.
-      } catch {
-        // Hashing failed (file vanished mid-listing, permission error, etc.)
-        // — not a Modrinth issue, so safe to skip without marking lookedUp.
-      }
-    });
+  const todo = files.filter(f => !(meta[f] && (meta[f].iconUrl || meta[f].lookedUp)));
+  if (todo.length === 0) return false;
+  const hashes = new Map(); // filename -> sha1
+  await runWithConcurrency(todo.map(f => async () => {
+    try { hashes.set(f, await fileSha1(path.join(dir, f))); } catch { /* vanished mid-listing */ }
+  }), 8);
+  let found;
+  try { found = await identifyBySha1([...new Set(hashes.values())], { api: MODRINTH_API, headers: MODRINTH_HEADERS }); }
+  catch { return false; }
+
+  const added = {};
+  for (const [f, sha1] of hashes) {
+    const existing = meta[f] || {};
+    const hit = found.get(sha1);
+    added[f] = meta[f] = hit ? {
+      ...existing,
+      iconUrl: hit.iconUrl || existing.iconUrl || null,
+      title: hit.title || existing.title || null,
+      projectId: hit.projectId || existing.projectId || null,
+      gameVersions: hit.gameVersions,
+      loaders: hit.loaders,
+      lookedUp: true,
+    } : { ...existing, lookedUp: true };
   }
-  if (jobs.length === 0) return false;
-  await runWithConcurrency(jobs, 4);
-  try { await fs.writeJson(path.join(dir, '.minedash-launcher.json'), meta, { spaces: 2 }); } catch {}
+  // This can finish long after the listing was answered, so merge into the
+  // file as it is now rather than undoing an install that happened meanwhile.
+  try {
+    const p = path.join(dir, '.minedash-launcher.json');
+    let current = {};
+    try { current = await fs.readJson(p); } catch {}
+    await fs.writeJson(p, { ...current, ...added }, { spaces: 2 });
+  } catch {}
   return true;
 }
 
-async function readProfileRegistry() {
-  try {
-    const d = await fs.readJson(profilesFile());
-    if (d && Array.isArray(d.instances)) return d;
-  } catch {}
-  return { instances: [] };
-}
+// The launcher's own stores go through json-store.js: a read that hits a
+// half-written file must never look like "no instances", because the next save
+// would make that true.
+const readProfileRegistry = () => readJson(profilesFile(), {
+  fallback: () => ({ instances: [] }), valid: d => Array.isArray(d?.instances),
+});
 
-async function writeProfileRegistry(data) {
-  await fs.ensureDir(DATA_DIR);
-  await fs.writeJson(profilesFile(), data, { spaces: 2 });
+const registryQueue = createQueue();
+// Change the registry: `change(reg)` runs on the current contents, one caller
+// at a time, and the result is saved. Whatever `change` returns is returned;
+// returning `false` skips the save.
+function updateRegistry(change) {
+  return registryQueue(async () => {
+    const reg = await readProfileRegistry();
+    const result = await change(reg);
+    if (result !== false) await writeJsonAtomic(profilesFile(), reg);
+    return result;
+  });
 }
 
 async function getInstance(instanceId) {
@@ -409,10 +372,11 @@ async function getInstance(instanceId) {
 async function removeInstanceCompletely(instanceId) {
   const dir = instanceDir(instanceId);
   if (await fs.pathExists(dir)) await fs.remove(dir);
-  const reg = await readProfileRegistry();
-  reg.instances = reg.instances.filter(i => i.id !== instanceId);
-  await writeProfileRegistry(reg);
+  await updateRegistry((reg) => { reg.instances = reg.instances.filter(i => i.id !== instanceId); });
 }
+
+// Is the game, or a download, running from this instance right now?
+const instanceInUse = (instanceId) => [...activeLaunches.values()].some(e => e?.instanceId === instanceId);
 
 // Returns the instance ID for a per-server launcher profile, creating it on
 // first launch. Each MineDash server gets its own isolated client profile so
@@ -421,33 +385,33 @@ async function removeInstanceCompletely(instanceId) {
 // later rename of the server doesn't orphan the instance.
 async function ensureServerInstance(server) {
   const id = `server-${server.id}`;
-  const reg = await readProfileRegistry();
-  let inst = reg.instances.find(i => i.id === id);
-  if (!inst) {
-    inst = {
-      id,
-      loader: server.type,
-      version: server.version,
-      // Show the server name in the instance dropdown so the user can tell
-      // which one's which. The serverInstance flag lets the UI render a small
-      // badge / hide the rename / link back to the server view if it wants to.
-      displayName: server.name,
-      createdAt: Date.now(),
-      serverInstance: true,
-      serverId: server.id,
-    };
-    reg.instances.push(inst);
-    await writeProfileRegistry(reg);
-  } else {
-    // Keep the displayName, loader and version in sync with the server config
-    // so the dropdown doesn't lie after the user renames or upgrades the server.
-    let changed = false;
-    if (inst.displayName !== server.name) { inst.displayName = server.name; changed = true; }
-    if (inst.loader !== server.type)      { inst.loader = server.type;      changed = true; }
-    if (inst.version !== server.version)  { inst.version = server.version;  changed = true; }
-    if (!inst.serverInstance)             { inst.serverInstance = true;     inst.serverId = server.id; changed = true; }
-    if (changed) await writeProfileRegistry(reg);
-  }
+  await updateRegistry((reg) => {
+    let inst = reg.instances.find(i => i.id === id);
+    if (!inst) {
+      inst = {
+        id,
+        loader: server.type,
+        version: server.version,
+        // Show the server name in the instance dropdown so the user can tell
+        // which one's which. The serverInstance flag lets the UI render a small
+        // badge / hide the rename / link back to the server view if it wants to.
+        displayName: server.name,
+        createdAt: Date.now(),
+        serverInstance: true,
+        serverId: server.id,
+      };
+      reg.instances.push(inst);
+    } else {
+      // Keep the displayName, loader and version in sync with the server config
+      // so the dropdown doesn't lie after the user renames or upgrades the server.
+      let changed = false;
+      if (inst.displayName !== server.name) { inst.displayName = server.name; changed = true; }
+      if (inst.loader !== server.type)      { inst.loader = server.type;      changed = true; }
+      if (inst.version !== server.version)  { inst.version = server.version;  changed = true; }
+      if (!inst.serverInstance)             { inst.serverInstance = true;     inst.serverId = server.id; changed = true; }
+      return changed;
+    }
+  });
   return id;
 }
 
@@ -455,21 +419,23 @@ async function ensureServerInstance(server) {
 // this loader+version yet. Used to give every legacy launch a registry entry.
 async function ensureDefaultInstance(loader, version) {
   const id = defaultInstanceId(loader, version);
-  const reg = await readProfileRegistry();
-  let inst = reg.instances.find(i => i.id === id);
-  if (!inst) {
-    inst = {
-      id,
-      loader,
-      version,
-      displayName: 'Default',
-      createdAt: Date.now(),
-      isDefault: true,
-    };
-    reg.instances.push(inst);
-    await writeProfileRegistry(reg);
-  }
-  return inst;
+  const existing = await getInstance(id);
+  if (existing) return existing;
+  return updateRegistry((reg) => {
+    let inst = reg.instances.find(i => i.id === id);
+    if (!inst) {
+      inst = {
+        id,
+        loader,
+        version,
+        displayName: 'Default',
+        createdAt: Date.now(),
+        isDefault: true,
+      };
+      reg.instances.push(inst);
+    }
+    return inst;
+  });
 }
 
 // On init, walk launcher-clients/ and make sure every existing `${loader}-${version}`
@@ -478,46 +444,47 @@ async function ensureDefaultInstance(loader, version) {
 async function migrateProfileDirsToRegistry() {
   const root = clientsRoot();
   if (!await fs.pathExists(root)) return;
-  const reg = await readProfileRegistry();
-  const known = new Set(reg.instances.map(i => i.id));
-  const dirs = await fs.readdir(root);
-  let changed = false;
-  for (const d of dirs) {
-    if (known.has(d)) continue;
-    const m = d.match(/^(vanilla|fabric|forge|neoforge)-(.+)$/);
-    if (!m) continue; // Skip non-legacy dirs (probably UUIDs already in registry)
-    reg.instances.push({
-      id: d,
-      loader: m[1],
-      version: m[2],
-      displayName: 'Default',
-      createdAt: Date.now(),
-      isDefault: true,
-    });
-    changed = true;
-  }
-  // Builds before 26.x support mapped NeoForge 26.3.0.x to the nonexistent
-  // Minecraft "1.26.3" — mods then all looked like the wrong version and the
-  // launch died with "Failed to find version 1.26.3". Repair those entries.
-  for (const inst of reg.instances) {
-    const fixed = mcv.normalizeMcVersion(inst.version);
-    if (fixed === inst.version) continue;
-    const oldVersion = inst.version;
-    // A default instance's id is its folder name, `${loader}-${version}`.
-    if (inst.id === defaultInstanceId(inst.loader, oldVersion)) {
-      const newId = defaultInstanceId(inst.loader, fixed);
-      if (!known.has(newId) && !await fs.pathExists(instanceDir(newId))) {
-        try {
-          if (await fs.pathExists(instanceDir(inst.id))) await fs.move(instanceDir(inst.id), instanceDir(newId));
-          inst.id = newId;
-        } catch { /* folder in use — keep the old id, still fix the version */ }
-      }
+  await updateRegistry(async (reg) => {
+    const known = new Set(reg.instances.map(i => i.id));
+    const dirs = await fs.readdir(root);
+    let changed = false;
+    for (const d of dirs) {
+      if (known.has(d)) continue;
+      const m = d.match(/^(vanilla|fabric|forge|neoforge)-(.+)$/);
+      if (!m) continue; // Skip non-legacy dirs (probably UUIDs already in registry)
+      reg.instances.push({
+        id: d,
+        loader: m[1],
+        version: m[2],
+        displayName: 'Default',
+        createdAt: Date.now(),
+        isDefault: true,
+      });
+      changed = true;
     }
-    inst.version = fixed;
-    if (typeof inst.displayName === 'string') inst.displayName = inst.displayName.split(oldVersion).join(fixed);
-    changed = true;
-  }
-  if (changed) await writeProfileRegistry(reg);
+    // Builds before 26.x support mapped NeoForge 26.3.0.x to the nonexistent
+    // Minecraft "1.26.3" — mods then all looked like the wrong version and the
+    // launch died with "Failed to find version 1.26.3". Repair those entries.
+    for (const inst of reg.instances) {
+      const fixed = mcv.normalizeMcVersion(inst.version);
+      if (fixed === inst.version) continue;
+      const oldVersion = inst.version;
+      // A default instance's id is its folder name, `${loader}-${version}`.
+      if (inst.id === defaultInstanceId(inst.loader, oldVersion)) {
+        const newId = defaultInstanceId(inst.loader, fixed);
+        if (!known.has(newId) && !await fs.pathExists(instanceDir(newId))) {
+          try {
+            if (await fs.pathExists(instanceDir(inst.id))) await fs.move(instanceDir(inst.id), instanceDir(newId));
+            inst.id = newId;
+          } catch { /* folder in use — keep the old id, still fix the version */ }
+        }
+      }
+      inst.version = fixed;
+      if (typeof inst.displayName === 'string') inst.displayName = inst.displayName.split(oldVersion).join(fixed);
+      changed = true;
+    }
+    return changed;
+  });
 }
 
 const DEFAULT_SETTINGS = {
@@ -617,22 +584,25 @@ function mergeInstanceOverrides(global, overrides) {
   return out;
 }
 
-async function readAccounts() {
-  try { return await fs.readJson(accountsFile()); }
-  catch { return { activeAccountId: null, accounts: [] }; }
-}
-async function writeAccounts(data) {
-  await fs.ensureDir(DATA_DIR);
-  await fs.writeJson(accountsFile(), data, { spaces: 2 });
+const readAccounts = () => readJson(accountsFile(), {
+  fallback: () => ({ activeAccountId: null, accounts: [] }), valid: d => Array.isArray(d?.accounts),
+});
+const accountsQueue = createQueue();
+// Same contract as updateRegistry.
+function updateAccounts(change) {
+  return accountsQueue(async () => {
+    const doc = await readAccounts();
+    const result = await change(doc);
+    if (result !== false) await writeJsonAtomic(accountsFile(), doc);
+    return result;
+  });
 }
 
 async function readSettings() {
-  try {
-    const d = await fs.readJson(settingsFile());
-    const s = { ...DEFAULT_SETTINGS, ...d };
-    s.lastVersion = mcv.normalizeMcVersion(s.lastVersion);
-    return s;
-  } catch { return { ...DEFAULT_SETTINGS }; }
+  const d = await readJson(settingsFile(), { fallback: () => ({}), valid: x => x && typeof x === 'object' && !Array.isArray(x) });
+  const s = { ...DEFAULT_SETTINGS, ...d };
+  s.lastVersion = mcv.normalizeMcVersion(s.lastVersion);
+  return s;
 }
 // Sync twin of readSettings. index.js needs the removeClientMods flag inside
 // the synchronous startProcess path, where awaiting would defer the JVM spawn.
@@ -642,9 +612,14 @@ function readSettingsSync() {
   } catch { return { ...DEFAULT_SETTINGS }; }
 }
 
-async function writeSettings(s) {
-  await fs.ensureDir(DATA_DIR);
-  await fs.writeJson(settingsFile(), s, { spaces: 2 });
+const settingsQueue = createQueue();
+function updateSettings(change) {
+  return settingsQueue(async () => {
+    const next = await readSettings();
+    await change(next);
+    await writeJsonAtomic(settingsFile(), next);
+    return next;
+  });
 }
 
 function stripAccount(a) {
@@ -1019,9 +994,7 @@ function register(app) {
 
     const id = crypto.randomUUID();
     const inst = { id, loader, version, displayName: name, createdAt: Date.now() };
-    const reg = await readProfileRegistry();
-    reg.instances.push(inst);
-    await writeProfileRegistry(reg);
+    await updateRegistry((reg) => { reg.instances.push(inst); });
     res.json(inst);
   });
 
@@ -1093,28 +1066,30 @@ function register(app) {
       }
     }
 
-    const reg = await readProfileRegistry();
-    const inst = reg.instances.find(i => i.id === id);
-    if (!inst) return res.status(404).json({ error: 'Instance not found' });
-    if (name !== null) inst.displayName = name;
-    if (javaChoice !== null) {
-      if (javaChoice === '') delete inst.java;
-      else inst.java = javaChoice;
-    }
-    if (ramChoice !== undefined) {
-      if (ramChoice === null) delete inst.ram;
-      else inst.ram = ramChoice;
-    }
-    if (clearLoaderPin) delete inst.loaderVersion;
-    if (overrideSet || overrideUnset) {
-      const cur = (inst.overrides && typeof inst.overrides === 'object') ? { ...inst.overrides } : {};
-      if (overrideUnset) for (const k of overrideUnset) delete cur[k];
-      if (overrideSet) Object.assign(cur, overrideSet);
-      if (Object.keys(cur).length === 0) delete inst.overrides;
-      else inst.overrides = cur;
-    }
-    await writeProfileRegistry(reg);
-    res.json(inst);
+    const updated = await updateRegistry((reg) => {
+      const inst = reg.instances.find(i => i.id === id);
+      if (!inst) return false;
+      if (name !== null) inst.displayName = name;
+      if (javaChoice !== null) {
+        if (javaChoice === '') delete inst.java;
+        else inst.java = javaChoice;
+      }
+      if (ramChoice !== undefined) {
+        if (ramChoice === null) delete inst.ram;
+        else inst.ram = ramChoice;
+      }
+      if (clearLoaderPin) delete inst.loaderVersion;
+      if (overrideSet || overrideUnset) {
+        const cur = (inst.overrides && typeof inst.overrides === 'object') ? { ...inst.overrides } : {};
+        if (overrideUnset) for (const k of overrideUnset) delete cur[k];
+        if (overrideSet) Object.assign(cur, overrideSet);
+        if (Object.keys(cur).length === 0) delete inst.overrides;
+        else inst.overrides = cur;
+      }
+      return inst;
+    });
+    if (!updated) return res.status(404).json({ error: 'Instance not found' });
+    res.json(updated);
   });
 
   // Java pool overview for the launcher settings UI: what's installed in the
@@ -1144,19 +1119,13 @@ function register(app) {
 
   app.delete('/api/launcher/instances/:id', async (req, res) => {
     const { id } = req.params;
-    const reg = await readProfileRegistry();
-    const inst = reg.instances.find(i => i.id === id);
-    if (!inst) return res.status(404).json({ error: 'Instance not found' });
+    if (!await getInstance(id)) return res.status(404).json({ error: 'Instance not found' });
 
     // Refuse if the game is currently running from this profile — otherwise
     // the rmdir would fail mid-way on Windows (locked JARs) and we'd be left
     // with a half-deleted folder + a missing registry entry.
-    for (const [, client] of activeLaunches) {
-      try {
-        if (client && client.options && client.options.root === instanceDir(id)) {
-          return res.status(409).json({ error: 'This instance is currently running. Close Minecraft first.' });
-        }
-      } catch {}
+    if (instanceInUse(id)) {
+      return res.status(409).json({ error: 'This instance is currently running. Close Minecraft first.' });
     }
 
     // Allow deleting any instance, including defaults. If the user wipes the
@@ -1171,8 +1140,7 @@ function register(app) {
       // orphaned folder on the next startup and "deletion" would silently undo.
       return res.status(500).json({ error: `Could not remove profile folder: ${err.message}. Close any program holding files in it (Minecraft, file explorer, antivirus) and try again.` });
     }
-    reg.instances = reg.instances.filter(i => i.id !== id);
-    await writeProfileRegistry(reg);
+    await updateRegistry((reg) => { reg.instances = reg.instances.filter(i => i.id !== id); });
     res.json({ ok: true });
   });
 
@@ -1196,6 +1164,9 @@ function register(app) {
     if (!inst) return res.status(404).json({ error: 'Instance not found' });
     if (inst.source !== 'browse-modpack' || !inst.modpackProjectId) {
       return res.status(400).json({ error: 'Only browse-installed modpacks can be updated this way.' });
+    }
+    if (instanceInUse(id)) {
+      return res.status(409).json({ error: 'This instance is currently running. Close Minecraft first.' });
     }
 
     // Pick the target version. If the caller didn't specify, use the latest
@@ -1323,18 +1294,24 @@ function register(app) {
     const kind = req.query.kind === 'crash' ? 'crash-reports' : 'logs';
     const p = safeChildPath(path.join(instanceDir(inst.id), kind), String(req.query.name || ''));
     if (!p) return res.status(400).json({ error: 'Invalid log name' });
-    // .gz logs (Minecraft rotates older ones) aren't human-readable as text —
-    // we only serve plain .log/.txt; the list still shows .gz so the user knows
-    // they exist on disk.
-    if (p.toLowerCase().endsWith('.gz')) {
-      return res.status(415).json({ error: 'This log is gzip-compressed. Open the folder to read it.' });
-    }
     let st;
     try {
       st = await fs.stat(p);
       if (!st.isFile()) return res.status(404).json({ error: 'Log not found' });
     } catch {
       return res.status(404).json({ error: 'Log not found' });
+    }
+    // Minecraft gzips yesterday's logs — usually the ones worth reading.
+    if (p.toLowerCase().endsWith('.gz')) {
+      let text;
+      try { text = zlib.gunzipSync(await fs.readFile(p), { maxOutputLength: 256 * 1024 * 1024 }); }
+      catch (err) { return res.status(500).json({ error: `Could not unpack the log: ${err.message}` }); }
+      return res.json({
+        name: path.basename(p),
+        sizeBytes: text.length,
+        truncated: text.length > LOG_TAIL_BYTES,
+        content: text.subarray(-LOG_TAIL_BYTES).toString('utf8'),
+      });
     }
     const start = Math.max(0, st.size - LOG_TAIL_BYTES);
     const truncated = start > 0;
@@ -1405,7 +1382,7 @@ function register(app) {
     if (!dir) return res.status(400).json({ error: 'Invalid world name' });
     const icon = path.join(dir, 'icon.png');
     if (!await fs.pathExists(icon)) return res.status(404).json({ error: 'No icon' });
-    res.sendFile(icon);
+    res.sendFile(icon, { dotfiles: 'allow' });
   });
 
   // Duplicate a world in place ("<name> copy", "<name> copy 2", …). Skips
@@ -1530,30 +1507,18 @@ function register(app) {
       // Streamed from disk — a multi-GB world never has to fit in memory.
       await zipStream.extractZip(req.file.path, tmpExtract);
 
-      // Locate the world root: either the extract dir itself (level.dat at zip
-      // root) or a single subfolder containing level.dat.
-      let worldRoot = null;
-      let baseName = (req.file.originalname || 'world').replace(/\.zip$/i, '').trim() || 'world';
-      if (await fs.pathExists(path.join(tmpExtract, 'level.dat'))) {
-        worldRoot = tmpExtract;
-      } else {
-        for (const entry of await fs.readdir(tmpExtract)) {
-          const sub = path.join(tmpExtract, entry);
-          if ((await fs.stat(sub)).isDirectory() && await fs.pathExists(path.join(sub, 'level.dat'))) {
-            worldRoot = sub;
-            baseName = entry;
-            break;
-          }
-        }
-      }
-      if (!worldRoot) {
+      // Same search as the server's import: maps are often packaged a few
+      // folders deep, beside a readme.
+      const found = await findWorldRoot(tmpExtract, (req.file.originalname || 'world').replace(/\.zip$/i, ''));
+      if (!found) {
         return res.status(400).json({ error: 'No level.dat found in the zip — that doesn\'t look like a Minecraft world.' });
       }
+      const worldRoot = found.root;
 
       const savesDir = path.join(instanceDir(inst.id), 'saves');
       await fs.ensureDir(savesDir);
-      // Sanitise the folder name (strip path separators) then de-dupe.
-      let safeBase = baseName.replace(/[\\/:*?"<>|]/g, '_').slice(0, 100) || 'world';
+      // Sanitise the folder name, then de-dupe.
+      const safeBase = sanitizeWorldName(found.baseName);
       let target = safeBase;
       for (let n = 2; await fs.pathExists(path.join(savesDir, target)); n++) target = `${safeBase} (${n})`;
       // Drop any session.lock the zip carried so the import never starts locked
@@ -1614,7 +1579,7 @@ function register(app) {
     if (!inst) return res.status(404).json({ error: 'Instance not found' });
     const p = safeChildPath(path.join(instanceDir(inst.id), 'screenshots'), req.params.filename);
     if (!p || !await fs.pathExists(p)) return res.status(404).json({ error: 'Screenshot not found' });
-    res.sendFile(p);
+    res.sendFile(p, { dotfiles: 'allow' });
   });
 
   app.delete('/api/launcher/instances/:id/screenshots/:filename', async (req, res) => {
@@ -1814,50 +1779,48 @@ function register(app) {
   });
   app.put('/api/launcher/settings', async (req, res) => {
     const incoming = req.body || {};
-    const current = await readSettings();
-    const next = { ...current };
+    const saved = await updateSettings((next) => {
 
-    // Sanitise each field — never trust the wire.
-    if (typeof incoming.ramGb === 'number' && incoming.ramGb >= 1 && incoming.ramGb <= 64) next.ramGb = Math.round(incoming.ramGb);
-    if (typeof incoming.windowWidth === 'number' && incoming.windowWidth >= 320) next.windowWidth = Math.round(incoming.windowWidth);
-    if (typeof incoming.windowHeight === 'number' && incoming.windowHeight >= 240) next.windowHeight = Math.round(incoming.windowHeight);
-    if (typeof incoming.fullscreen === 'boolean') next.fullscreen = incoming.fullscreen;
-    if (typeof incoming.javaPath === 'string') next.javaPath = incoming.javaPath.trim();
-    if (['hide', 'keep'].includes(incoming.afterLaunch)) next.afterLaunch = incoming.afterLaunch;
-    if (typeof incoming.showSnapshots === 'boolean') next.showSnapshots = incoming.showSnapshots;
-    if (typeof incoming.onlyInstalled === 'boolean') next.onlyInstalled = incoming.onlyInstalled;
-    if (typeof incoming.elybySkins === 'boolean') next.elybySkins = incoming.elybySkins;
-    if (typeof incoming.lastLoader === 'string' && ['vanilla','fabric','forge','neoforge',''].includes(incoming.lastLoader)) next.lastLoader = incoming.lastLoader;
-    if (typeof incoming.lastVersion === 'string') next.lastVersion = incoming.lastVersion.trim();
-    if (typeof incoming.lastInstanceId === 'string') next.lastInstanceId = incoming.lastInstanceId.trim();
-    if (['system', 'light', 'dark', 'oled'].includes(incoming.theme)) next.theme = incoming.theme;
-    if (typeof incoming.quitOnGameClose === 'boolean') next.quitOnGameClose = incoming.quitOnGameClose;
-    if (typeof incoming.preLaunchCommand === 'string') next.preLaunchCommand = incoming.preLaunchCommand.slice(0, 4000);
-    if (typeof incoming.postExitCommand === 'string') next.postExitCommand = incoming.postExitCommand.slice(0, 4000);
-    if (Array.isArray(incoming.gameEnv)) {
-      // Keep only well-formed { name, value } pairs with a non-empty name.
-      // Trim names, coerce values to strings, and cap the list so a malformed
-      // client can't bloat the settings file or the launch environment.
-      next.gameEnv = incoming.gameEnv
-        .filter(e => e && typeof e.name === 'string' && e.name.trim())
-        .slice(0, 100)
-        .map(e => ({ name: e.name.trim().slice(0, 200), value: (e.value == null ? '' : String(e.value)).slice(0, 2000) }));
-    }
-    if (typeof incoming.recordPlaytime === 'boolean') next.recordPlaytime = incoming.recordPlaytime;
-    if (typeof incoming.showPlaytime === 'boolean') next.showPlaytime = incoming.showPlaytime;
-    if (typeof incoming.showTotalPlaytime === 'boolean') next.showTotalPlaytime = incoming.showTotalPlaytime;
-    if (typeof incoming.durationsInHours === 'boolean') next.durationsInHours = incoming.durationsInHours;
-    if (typeof incoming.consoleShowOnLaunch === 'boolean') next.consoleShowOnLaunch = incoming.consoleShowOnLaunch;
-    if (typeof incoming.consoleShowOnCrash === 'boolean') next.consoleShowOnCrash = incoming.consoleShowOnCrash;
-    if (typeof incoming.consoleHideOnExit === 'boolean') next.consoleHideOnExit = incoming.consoleHideOnExit;
-    if (typeof incoming.useSystemGlfw === 'boolean') next.useSystemGlfw = incoming.useSystemGlfw;
-    if (typeof incoming.glfwPath === 'string') next.glfwPath = incoming.glfwPath.trim().slice(0, 1000);
-    if (typeof incoming.useSystemOpenal === 'boolean') next.useSystemOpenal = incoming.useSystemOpenal;
-    if (typeof incoming.openalPath === 'string') next.openalPath = incoming.openalPath.trim().slice(0, 1000);
-    if (typeof incoming.removeClientMods === 'boolean') next.removeClientMods = incoming.removeClientMods;
-
-    await writeSettings(next);
-    res.json(next);
+      // Sanitise each field — never trust the wire.
+      if (typeof incoming.ramGb === 'number' && incoming.ramGb >= 1 && incoming.ramGb <= 64) next.ramGb = Math.round(incoming.ramGb);
+      if (typeof incoming.windowWidth === 'number' && incoming.windowWidth >= 320) next.windowWidth = Math.round(incoming.windowWidth);
+      if (typeof incoming.windowHeight === 'number' && incoming.windowHeight >= 240) next.windowHeight = Math.round(incoming.windowHeight);
+      if (typeof incoming.fullscreen === 'boolean') next.fullscreen = incoming.fullscreen;
+      if (typeof incoming.javaPath === 'string') next.javaPath = incoming.javaPath.trim();
+      if (['hide', 'keep'].includes(incoming.afterLaunch)) next.afterLaunch = incoming.afterLaunch;
+      if (typeof incoming.showSnapshots === 'boolean') next.showSnapshots = incoming.showSnapshots;
+      if (typeof incoming.onlyInstalled === 'boolean') next.onlyInstalled = incoming.onlyInstalled;
+      if (typeof incoming.elybySkins === 'boolean') next.elybySkins = incoming.elybySkins;
+      if (typeof incoming.lastLoader === 'string' && ['vanilla','fabric','forge','neoforge',''].includes(incoming.lastLoader)) next.lastLoader = incoming.lastLoader;
+      if (typeof incoming.lastVersion === 'string') next.lastVersion = incoming.lastVersion.trim();
+      if (typeof incoming.lastInstanceId === 'string') next.lastInstanceId = incoming.lastInstanceId.trim();
+      if (['system', 'light', 'dark', 'oled'].includes(incoming.theme)) next.theme = incoming.theme;
+      if (typeof incoming.quitOnGameClose === 'boolean') next.quitOnGameClose = incoming.quitOnGameClose;
+      if (typeof incoming.preLaunchCommand === 'string') next.preLaunchCommand = incoming.preLaunchCommand.slice(0, 4000);
+      if (typeof incoming.postExitCommand === 'string') next.postExitCommand = incoming.postExitCommand.slice(0, 4000);
+      if (Array.isArray(incoming.gameEnv)) {
+        // Keep only well-formed { name, value } pairs with a non-empty name.
+        // Trim names, coerce values to strings, and cap the list so a malformed
+        // client can't bloat the settings file or the launch environment.
+        next.gameEnv = incoming.gameEnv
+          .filter(e => e && typeof e.name === 'string' && e.name.trim())
+          .slice(0, 100)
+          .map(e => ({ name: e.name.trim().slice(0, 200), value: (e.value == null ? '' : String(e.value)).slice(0, 2000) }));
+      }
+      if (typeof incoming.recordPlaytime === 'boolean') next.recordPlaytime = incoming.recordPlaytime;
+      if (typeof incoming.showPlaytime === 'boolean') next.showPlaytime = incoming.showPlaytime;
+      if (typeof incoming.showTotalPlaytime === 'boolean') next.showTotalPlaytime = incoming.showTotalPlaytime;
+      if (typeof incoming.durationsInHours === 'boolean') next.durationsInHours = incoming.durationsInHours;
+      if (typeof incoming.consoleShowOnLaunch === 'boolean') next.consoleShowOnLaunch = incoming.consoleShowOnLaunch;
+      if (typeof incoming.consoleShowOnCrash === 'boolean') next.consoleShowOnCrash = incoming.consoleShowOnCrash;
+      if (typeof incoming.consoleHideOnExit === 'boolean') next.consoleHideOnExit = incoming.consoleHideOnExit;
+      if (typeof incoming.useSystemGlfw === 'boolean') next.useSystemGlfw = incoming.useSystemGlfw;
+      if (typeof incoming.glfwPath === 'string') next.glfwPath = incoming.glfwPath.trim().slice(0, 1000);
+      if (typeof incoming.useSystemOpenal === 'boolean') next.useSystemOpenal = incoming.useSystemOpenal;
+      if (typeof incoming.openalPath === 'string') next.openalPath = incoming.openalPath.trim().slice(0, 1000);
+      if (typeof incoming.removeClientMods === 'boolean') next.removeClientMods = incoming.removeClientMods;
+    });
+    res.json(saved);
   });
 
   // Install a Modrinth file (mod / resourcepack / shader) into a profile.
@@ -2068,8 +2031,7 @@ function register(app) {
         modpackProjectId: projectId,
         iconUrl: req.body?.iconUrl || null,
       };
-      reg.instances.push(inst);
-      await writeProfileRegistry(reg);
+      await updateRegistry((r) => { r.instances.push(inst); });
 
       const sessionId = crypto.randomUUID();
 
@@ -2307,12 +2269,15 @@ function register(app) {
         if (!file) { failed.push({ filename: f, reason: 'No primary file in version' }); continue; }
         if (file.filename === f) { failed.push({ filename: f, reason: 'Already on the correct version' }); continue; }
 
-        const dlRes = await fetch(file.url, { headers: MODRINTH_HEADERS });
-        if (!dlRes.ok) { failed.push({ filename: f, reason: `Download failed (${dlRes.status})` }); continue; }
-        const buf = Buffer.from(await dlRes.arrayBuffer());
-
-        await fs.remove(path.join(modsDir, f));
-        await fs.writeFile(path.join(modsDir, file.filename), buf);
+        // Downloaded and verified before the old jar moves; the old one goes to
+        // the update backup rather than being deleted.
+        const staging = path.join(modsDir, `.${file.filename}.minedash-tmp`);
+        await modrinthResolve.downloadVersionFile(file, staging, { headers: MODRINTH_HEADERS });
+        await modCompat.replaceWithBackup({
+          modsDir, backupDir: path.join(profileDir, '.minedash-update-backup'),
+          oldName: f, newName: file.filename, newJarPath: staging,
+        });
+        await renameLauncherMod(profileDir, f, file.filename, null);
         delete meta[f];
         meta[file.filename] = {
           iconUrl: m.iconUrl || null,
@@ -2553,6 +2518,11 @@ function register(app) {
 
     for (const f of files) {
       const name = f.originalname;
+      if (!isSafeFileName(name)) {
+        failed.push({ filename: name, reason: 'Invalid file name' });
+        await fs.remove(f.path).catch(() => {});
+        continue;
+      }
       const isJar = /\.jar$/i.test(name);
       const isZip = /\.zip$/i.test(name);
       if (projectType === 'mod' && !isJar) {
@@ -2711,13 +2681,13 @@ function register(app) {
     if (!await fs.pathExists(profileDir)) {
       return res.status(404).json({ error: 'Profile not installed' });
     }
+    if (instanceInUse(id)) {
+      return res.status(409).json({ error: 'This version is currently running. Close Minecraft first.' });
+    }
     try {
-      await fs.remove(profileDir);
-      // Remove the default registry entry too — it'll be re-created the next
+      // Removes the default registry entry too — it'll be re-created the next
       // time someone launches this loader+version.
-      const reg = await readProfileRegistry();
-      reg.instances = reg.instances.filter(i => i.id !== id);
-      await writeProfileRegistry(reg);
+      await removeInstanceCompletely(id);
       res.json({ ok: true });
     } catch (err) {
       res.status(500).json({ error: err.message });
@@ -2778,7 +2748,6 @@ function register(app) {
         try {
           const mc = await xbox.getMinecraft();
           if (!mc.profile?.name) throw new Error('Account does not own Minecraft.');
-          const accounts = await readAccounts();
           const account = {
             id: crypto.randomUUID(),
             type: 'microsoft',
@@ -2786,9 +2755,12 @@ function register(app) {
             uuid: mc.profile.id,
             mcToken: mc.getToken(true),
           };
-          accounts.accounts.push(account);
-          accounts.activeAccountId = account.id;
-          await writeAccounts(accounts);
+          await updateAccounts((doc) => {
+            // Signing in again replaces the old entry, not adds a twin.
+            doc.accounts = doc.accounts.filter(a => !(a.type === 'microsoft' && a.uuid === account.uuid));
+            doc.accounts.push(account);
+            doc.activeAccountId = account.id;
+          });
           const session = msSessions.get(sessionId) || {};
           session.status = 'complete';
           session.account = stripAccount(account);
@@ -2851,9 +2823,10 @@ function register(app) {
       // launch so in-game skins resolve. Only looked up when skins are enabled.
       elybyUuid: elybySkins ? await resolveElyByUuid(username) : null,
     };
-    accounts.accounts.push(account);
-    if (!accounts.activeAccountId) accounts.activeAccountId = account.id;
-    await writeAccounts(accounts);
+    await updateAccounts((doc) => {
+      doc.accounts.push(account);
+      if (!doc.activeAccountId) doc.activeAccountId = account.id;
+    });
     res.json(stripAccount(account));
   });
 
@@ -2869,29 +2842,31 @@ function register(app) {
     if (typeof req.body?.elybySkins === 'boolean') {
       account.elybySkins = req.body.elybySkins;
       account.elybyUuid = account.elybySkins ? await resolveElyByUuid(account.username) : null;
+      await updateAccounts((doc) => {
+        const a = doc.accounts.find(x => x.id === account.id);
+        if (a) Object.assign(a, { elybySkins: account.elybySkins, elybyUuid: account.elybyUuid });
+      });
     }
-    await writeAccounts(accounts);
     res.json(stripAccount(account));
   });
 
   app.post('/api/launcher/accounts/:id/activate', async (req, res) => {
-    const accounts = await readAccounts();
-    if (!accounts.accounts.find(a => a.id === req.params.id)) {
-      return res.status(404).json({ error: 'Account not found' });
-    }
-    accounts.activeAccountId = req.params.id;
-    await writeAccounts(accounts);
-    res.json({ activeAccountId: accounts.activeAccountId });
+    const ok = await updateAccounts((doc) => {
+      if (!doc.accounts.some(a => a.id === req.params.id)) return false;
+      doc.activeAccountId = req.params.id;
+      return true;
+    });
+    if (!ok) return res.status(404).json({ error: 'Account not found' });
+    res.json({ activeAccountId: req.params.id });
   });
 
   app.delete('/api/launcher/accounts/:id', async (req, res) => {
-    const accounts = await readAccounts();
-    accounts.accounts = accounts.accounts.filter(a => a.id !== req.params.id);
-    if (accounts.activeAccountId === req.params.id) {
-      accounts.activeAccountId = accounts.accounts[0]?.id || null;
-    }
-    await writeAccounts(accounts);
-    res.json({ activeAccountId: accounts.activeAccountId });
+    const activeAccountId = await updateAccounts((doc) => {
+      doc.accounts = doc.accounts.filter(a => a.id !== req.params.id);
+      if (doc.activeAccountId === req.params.id) doc.activeAccountId = doc.accounts[0]?.id || null;
+      return doc.activeAccountId;
+    });
+    res.json({ activeAccountId });
   });
 
   // Player head avatar. Cosmetic only. Query params come straight off the
@@ -3036,8 +3011,15 @@ function register(app) {
 
     // Track when this account was last used to play (display-only, surfaced in
     // Settings → Accounts). Best-effort persist.
+    // Only that field: `accounts` was read before the skins lookup above, which
+    // can take seconds, and saving it whole undid any change made meanwhile.
     account.lastUsedAt = Date.now();
-    try { await writeAccounts(accounts); } catch {}
+    try {
+      await updateAccounts((doc) => {
+        const a = doc.accounts.find(x => x.id === account.id);
+        if (a) a.lastUsedAt = account.lastUsedAt;
+      });
+    } catch {}
 
     const launchId = crypto.randomUUID();
     res.json({ ok: true, launchId });
@@ -3045,8 +3027,7 @@ function register(app) {
     // Remember what the user launched so the Play form reopens to the same
     // instance next time MineDash starts.
     try {
-      const persisted = { ...settings, lastLoader: loader, lastVersion: version, lastInstanceId: instance.id };
-      await writeSettings(persisted);
+      await updateSettings((s) => { s.lastLoader = loader; s.lastVersion = version; s.lastInstanceId = instance.id; });
     } catch {}
 
     // The user may have hit Stop while we were between res.json and here (the
@@ -3174,13 +3155,14 @@ function register(app) {
 async function recordInstancePlaytime(instanceId, ms) {
   if (!instanceId || !(ms > 0)) return;
   try {
-    const reg = await readProfileRegistry();
-    const inst = reg.instances.find(i => i.id === instanceId);
-    if (!inst) return;
-    inst.playtimeMs = (inst.playtimeMs || 0) + ms;
-    inst.lastPlayed = Date.now();
-    await writeProfileRegistry(reg);
-    if (io) io.emit('instances_changed');
+    const saved = await updateRegistry((reg) => {
+      const inst = reg.instances.find(i => i.id === instanceId);
+      if (!inst) return false;
+      inst.playtimeMs = (inst.playtimeMs || 0) + ms;
+      inst.lastPlayed = Date.now();
+      return true;
+    });
+    if (saved && io) io.emit('instances_changed');
   } catch (err) {
     console.warn('[launcher] recordPlaytime failed:', err.message);
   }
@@ -3196,7 +3178,18 @@ function forkLaunchWorker(payload) {
     silent: true,
   });
 
-  activeLaunches.set(payload.launchId, { worker, cleanupInstanceId: payload.cleanupInstanceId || null });
+  activeLaunches.set(payload.launchId, {
+    worker,
+    instanceId: payload.launchArgs?.instance?.id || null,
+    cleanupInstanceId: payload.cleanupInstanceId || null,
+  });
+
+  // Add the time since the game opened to the instance's play time.
+  const recordPlay = (entry) => {
+    if (!entry?.playStart || payload.launchArgs?.settings?.recordPlaytime === false) return;
+    recordInstancePlaytime(payload.launchArgs?.instance?.id, Date.now() - entry.playStart);
+    entry.playStart = null;
+  };
 
   // Full pre-install runs through the same worker/runLaunch path (so it's
   // cancellable and out-of-process like a normal launch), but the Browse UI
@@ -3242,11 +3235,8 @@ function forkLaunchWorker(payload) {
         const entry = activeLaunches.get(payload.launchId);
         if (event === 'launched' && entry) {
           entry.playStart = Date.now();
-        } else if (event === 'close' && entry && entry.playStart
-            && data && data.code !== 'cancelled' && data.code !== 'prepared'
-            && payload.launchArgs?.settings?.recordPlaytime !== false) {
-          recordInstancePlaytime(payload.launchArgs?.instance?.id, Date.now() - entry.playStart);
-          entry.playStart = null;
+        } else if (event === 'close') {
+          recordPlay(entry);
         }
       }
       // Track terminal events so the worker.on('exit') handler below doesn't
@@ -3264,13 +3254,11 @@ function forkLaunchWorker(payload) {
     } else if (msg.kind === 'persist_account') {
       // The worker refreshed the Microsoft token mid-launch and wants the
       // parent to persist it. Best-effort write; failures are logged.
-      writeAccounts(msg.accountsDoc).catch(err =>
-        console.warn('[launcher] persist_account failed:', err.message),
-      );
-    } else if (msg.kind === 'persist_settings') {
-      writeSettings(msg.settings).catch(err =>
-        console.warn('[launcher] persist_settings failed:', err.message),
-      );
+      updateAccounts((doc) => {
+        const a = doc.accounts.find(x => x.id === msg.accountId);
+        if (!a) return false; // signed out while the game was starting
+        a.mcToken = msg.mcToken;
+      }).catch(err => console.warn('[launcher] persist_account failed:', err.message));
     }
   });
 
@@ -3282,6 +3270,9 @@ function forkLaunchWorker(payload) {
     activeLaunches.delete(payload.launchId);
     cancelledLaunches.delete(payload.launchId);
     if (payload.modpackSessionId) activeModpackInstalls.delete(payload.modpackSessionId);
+    // Stopping the game from MineDash ends the worker without a close event;
+    // the hours before that were still played.
+    recordPlay(entry);
     if (wasCancelled) {
       // Cancel path. The worker (and its file locks) is gone now, so wipe the
       // partially-installed instance the pre-install registered up-front before
@@ -3303,15 +3294,9 @@ function forkLaunchWorker(payload) {
     // If the worker died abnormally (signal kill or non-zero exit) without
     // a prior `close`/`error` IPC event, the UI would otherwise sit on a
     // running-state forever. Emit a synthetic error so it resets.
-    if (code !== 0 && code !== null) {
-      routeEvent(payload.launchId, 'error', {
-        message: `Launcher worker exited unexpectedly (code ${code}${signal ? `, signal ${signal}` : ''})`,
-      });
-    } else if (signal && signal !== 'SIGTERM') {
-      routeEvent(payload.launchId, 'error', {
-        message: `Launcher worker was terminated (${signal})`,
-      });
-    }
+    routeEvent(payload.launchId, 'error', {
+      message: `Launcher worker exited unexpectedly (${signal ? `signal ${signal}` : `code ${code}`})`,
+    });
   });
 
   worker.on('error', (err) => {
@@ -3509,7 +3494,8 @@ function runHookCommand({ cmd, env, launchId, label }) {
     if (!cmd || !String(cmd).trim()) return resolve(0);
     emit(launchId, 'status', { message: `Running ${label}…` });
     emit(launchId, 'log', { message: `[${label}] $ ${cmd}\n` });
-    const child = exec(String(cmd), { env, windowsHide: true });
+    // spawn, not exec: exec kills the command once it has printed 1 MB.
+    const child = spawn(String(cmd), { env, windowsHide: true, shell: true });
     child.stdout?.on('data', (d) => emit(launchId, 'log', { message: String(d) }));
     child.stderr?.on('data', (d) => emit(launchId, 'log', { message: String(d) }));
     child.on('error', reject);
@@ -3576,7 +3562,7 @@ async function runLaunch({ launchId, instance, account, accountsDoc, syncServer,
       const mc = await msmc.mcTokenToolbox.fromToken(auth, account.mcToken, true);
       authorization = mc.mclc(true);
       account.mcToken = mc.getToken(true);
-      await writeAccounts(accountsDoc);
+      _persistToken(account);
     } catch (err) {
       throw new Error('Microsoft session expired. Re-add the account. (' + err.message + ')');
     }
@@ -3600,7 +3586,7 @@ async function runLaunch({ launchId, instance, account, accountsDoc, syncServer,
   // must never block a launch.
   try {
     await ensureClientSkinMod({
-      profileRoot, loader, version,
+      profileRoot, loader, version, tried: triedIds,
       onStatus: (m) => emit(launchId, 'status', { message: m }),
       onLog: (msg) => emit(launchId, 'log', { message: msg }),
     });
@@ -3863,6 +3849,29 @@ async function runLaunch({ launchId, instance, account, accountsDoc, syncServer,
                 instanceNow = (await patchInstance(instance.id, { ram: next })) || { ...instanceNow, ram: next };
                 return `${next} GB`;
               },
+              // Windows couldn't give Java memory: shrink an oversized heap for
+              // this instance only (the global setting stays as the user set it).
+              lowerRam: async () => {
+                const totalGb = Math.floor(require('os').totalmem() / (1024 ** 3));
+                const target = Math.max(4, Math.min(8, Math.floor(totalGb * 0.25)));
+                if (target >= ramGb) return null;
+                instanceNow = (await patchInstance(instance.id, { ram: target })) || { ...instanceNow, ram: target };
+                return `${target} GB`;
+              },
+              // Graphics card out of video memory: switch the shaderpack off in
+              // Iris/Oculus's own config. Nothing is lost — K turns it back on.
+              disableShaders: async () => {
+                for (const name of ['iris.properties', 'oculus.properties']) {
+                  const p = path.join(profileRoot, 'config', name);
+                  let text;
+                  try { text = await fs.readFile(p, 'utf8'); } catch { continue; }
+                  if (!/^enableShaders\s*=\s*true\s*$/m.test(text)) continue;
+                  const pack = (text.match(/^shaderPack\s*=\s*(.+)$/m) || [])[1]?.trim() || 'in use';
+                  await fs.writeFile(p, text.replace(/^enableShaders\s*=\s*true\s*$/m, 'enableShaders=false'));
+                  return pack;
+                }
+                return null;
+              },
               pinLoader: neoBuild ? async (cutoffMs) => {
                 const build = await neoforgeBuildBefore(version, cutoffMs, neoBuild);
                 if (!build) return null;
@@ -3926,7 +3935,7 @@ async function runLaunch({ launchId, instance, account, accountsDoc, syncServer,
     // has only just spawned, so we kill it before it shows a window and emit
     // close so the UI can flip out of its 'cancelling' state.
     if (_isCancelled(launchId)) {
-      try { child.kill('SIGTERM'); } catch {}
+      await killTree(child.pid);
       _clearCancel(launchId);
       activeLaunches.delete(launchId);
       emit(launchId, 'close', { code: 'cancelled' });
@@ -3940,13 +3949,9 @@ async function runLaunch({ launchId, instance, account, accountsDoc, syncServer,
     // modpack's mods/overrides on top. We emit our own terminal event; the
     // mclc 'close' handler is a no-op under prepareOnly.
     if (prepareOnly) {
-      try {
-        if (process.platform === 'win32' && child.pid) {
-          exec(`taskkill /F /T /PID ${child.pid}`, () => {});
-        } else {
-          child.kill('SIGKILL');
-        }
-      } catch {}
+      // Waited for: this worker exits soon after, and a kill still on its way
+      // then never happens — leaving a game window nobody asked for.
+      await killTree(child.pid);
       try {
         if (modpackInstall && modpackInstall.url) {
           await installModpackIntoProfile({
@@ -4221,10 +4226,13 @@ const CUSTOM_SKIN_LOADER_CONFIG = {
 // Fabric jar; forge/neoforge by the Universal/ForgeV3 jar.
 const SKIN_MOD_LOADERS = new Set(['fabric', 'quilt', 'forge', 'neoforge']);
 
-async function ensureClientSkinMod({ profileRoot, loader, version, onStatus, onLog }) {
+async function ensureClientSkinMod({ profileRoot, loader, version, tried = new Set(), onStatus, onLog }) {
   if (!loader || !SKIN_MOD_LOADERS.has(loader)) return; // vanilla has no mod loader
   const targetDir = path.join(profileRoot, 'mods');
   await fs.ensureDir(targetDir);
+  // Turned off by the user (or by the crash auto-fix): leave it off. This runs
+  // on every launch, so installing it again made the switch do nothing.
+  if ((await fs.readdir(targetDir)).some(f => /^CustomSkinLoader.*\.jar\.disabled$/i.test(f))) return;
 
   // Resolve the right CustomSkinLoader build for this loader + MC version.
   const vParams = new URLSearchParams();
@@ -4232,8 +4240,9 @@ async function ensureClientSkinMod({ profileRoot, loader, version, onStatus, onL
   vParams.set('loaders', JSON.stringify([loader]));
   const vRes = await fetch(`${MODRINTH_LOOKUP_API}/project/customskinloader/version?${vParams}`, { headers: MODRINTH_LOOKUP_HEADERS });
   if (!vRes.ok) throw new Error(`Modrinth returned ${vRes.status}`);
-  const versions = await vRes.json();
-  if (!Array.isArray(versions) || versions.length === 0) {
+  // Not a build the crash auto-fix just swapped out for crashing.
+  const versions = (await vRes.json()).filter(v => !tried.has(`badver|${v.id}`));
+  if (versions.length === 0) {
     onLog?.(`[skins] No CustomSkinLoader build for ${loader} ${version}.\n`);
     return;
   }
@@ -4279,10 +4288,43 @@ async function ensureClientSkinMod({ profileRoot, loader, version, onStatus, onL
   }
 }
 
+// ─── Launching without a connection ──────────────────────────────────────────
+// Every modded launch asks the loader's site for the newest build first. With no
+// connection that request failed and so did the launch, although everything
+// needed was already on disk. These find the newest build already installed.
+const newestFirst = (names) => names.sort((a, b) => mcv.compareVersionsDesc(
+  a.replace(/[^\d.]+/g, '.'), b.replace(/[^\d.]+/g, '.')));
+const listNames = (dir) => fs.readdir(dir).catch(() => []);
+
+async function installedFabricProfile(mcVersion, profileRoot) {
+  const names = (await listNames(path.join(profileRoot, 'versions')))
+    .filter(n => n.startsWith('fabric-loader-') && n.endsWith(`-${mcVersion}`));
+  for (const n of newestFirst(names)) {
+    if (await fs.pathExists(path.join(profileRoot, 'versions', n, `${n}.json`))) return n;
+  }
+  return null;
+}
+
+async function cachedInstaller(profileRoot, prefix) {
+  const names = (await listNames(path.join(profileRoot, 'forge-installers')))
+    .filter(n => n.startsWith(prefix) && n.endsWith('-installer.jar'));
+  return names.length ? path.join(profileRoot, 'forge-installers', newestFirst(names)[0]) : null;
+}
+
+const fetchLoaderInfo = async (url, name) => {
+  const r = await fetch(url, { signal: AbortSignal.timeout(20000) });
+  if (!r.ok) throw new Error(`${name} returned ${r.status}`);
+  return r.json();
+};
+
 async function installFabricProfile(mcVersion, profileRoot) {
-  const r = await fetch(`https://meta.fabricmc.net/v2/versions/loader/${mcVersion}`);
-  if (!r.ok) throw new Error(`Fabric meta returned ${r.status}`);
-  const loaders = await r.json();
+  let loaders;
+  try { loaders = await fetchLoaderInfo(`https://meta.fabricmc.net/v2/versions/loader/${mcVersion}`, 'Fabric meta'); }
+  catch (err) {
+    const installed = await installedFabricProfile(mcVersion, profileRoot);
+    if (installed) return installed;
+    throw new Error(`Couldn't reach Fabric's servers, and Fabric isn't installed for ${mcVersion} yet (${err.message})`);
+  }
   if (!Array.isArray(loaders) || loaders.length === 0) {
     throw new Error('No Fabric loader available for Minecraft ' + mcVersion);
   }
@@ -4295,9 +4337,7 @@ async function installFabricProfile(mcVersion, profileRoot) {
   if (!await fs.pathExists(jsonPath)) {
     const pr = await fetch(`https://meta.fabricmc.net/v2/versions/loader/${mcVersion}/${loaderVersion}/profile/json`);
     if (!pr.ok) throw new Error(`Fabric profile JSON returned ${pr.status}`);
-    const profileJson = await pr.json();
-    await fs.ensureDir(versionsDir);
-    await fs.writeJson(jsonPath, profileJson);
+    await writeJsonAtomic(jsonPath, await pr.json());
   }
   return profileName;
 }
@@ -4305,9 +4345,14 @@ async function installFabricProfile(mcVersion, profileRoot) {
 // Download the Forge installer JAR for the given MC version (using the recommended
 // Forge build from the promotions feed). Returns the absolute path so MCLC can run it.
 async function downloadForgeInstaller(mcVersion, profileRoot, launchId) {
-  const promoR = await fetch('https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json');
-  if (!promoR.ok) throw new Error(`Forge promotions returned ${promoR.status}`);
-  const promos = (await promoR.json()).promos || {};
+  let promos;
+  try {
+    promos = (await fetchLoaderInfo('https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json', 'Forge')).promos || {};
+  } catch (err) {
+    const cached = await cachedInstaller(profileRoot, `forge-${mcVersion}-`);
+    if (cached) return cached;
+    throw new Error(`Couldn't reach Forge's servers (${err.message})`);
+  }
   const forgeVer = promos[`${mcVersion}-recommended`] || promos[`${mcVersion}-latest`];
   if (!forgeVer) throw new Error(`No Forge build for Minecraft ${mcVersion}`);
 
@@ -4318,11 +4363,15 @@ async function downloadForgeInstaller(mcVersion, profileRoot, launchId) {
   if (await fs.pathExists(dest)) return dest;
 
   emit(launchId, 'status', { message: `Downloading Forge ${forgeVer}…` });
-  const url = `https://maven.minecraftforge.net/net/minecraftforge/forge/${full}/forge-${full}-installer.jar`;
-  const r = await fetch(url);
-  if (!r.ok) throw new Error(`Forge installer download failed (${r.status}). URL: ${url}`);
-  await fs.writeFile(dest, Buffer.from(await r.arrayBuffer()));
+  await downloadInstaller(`https://maven.minecraftforge.net/net/minecraftforge/forge/${full}/forge-${full}-installer.jar`, dest, 'Forge');
   return dest;
+}
+
+// Installers are cached by name, so a truncated one (Stop pressed mid-download)
+// would be used forever — downloadFile only names it once it's complete.
+async function downloadInstaller(url, dest, name) {
+  try { await downloadFile(url, dest); }
+  catch (err) { throw new Error(`${name} installer download failed (${err.message}). URL: ${url}`); }
 }
 
 // ForgeWrapper is what lets mclc launch modern (1.13+) Forge — it becomes the
@@ -4388,9 +4437,8 @@ async function ensureForgeWrapper(profileRoot, launchId) {
 
 // Every NeoForge release directory on the maven (oldest first).
 async function neoforgeMavenDirs() {
-  const listR = await fetch('https://maven.neoforged.net/api/maven/details/releases/net/neoforged/neoforge');
-  if (!listR.ok) throw new Error(`NeoForge maven returned ${listR.status}`);
-  return (await listR.json()).files || [];
+  const list = await fetchLoaderInfo('https://maven.neoforged.net/api/maven/details/releases/net/neoforged/neoforge', 'NeoForge maven');
+  return list.files || [];
 }
 
 // When a NeoForge build was published (ms), from its files' upload times.
@@ -4435,14 +4483,14 @@ async function neoforgeBuildBefore(mcVersion, cutoffMs, currentBuild) {
 
 // Update fields on an instance's registry entry; returns the updated entry.
 async function patchInstance(instanceId, patch) {
-  const reg = await readProfileRegistry();
-  const inst = reg.instances.find(i => i.id === instanceId);
-  if (!inst) return null;
-  for (const [k, v] of Object.entries(patch)) {
-    if (v === undefined || v === null) delete inst[k]; else inst[k] = v;
-  }
-  await writeProfileRegistry(reg);
-  return inst;
+  return (await updateRegistry((reg) => {
+    const inst = reg.instances.find(i => i.id === instanceId);
+    if (!inst) return false;
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === undefined || v === null) delete inst[k]; else inst[k] = v;
+    }
+    return inst;
+  })) || null;
 }
 
 // Download the NeoForge installer JAR. NeoForge versions are derived from MC versions:
@@ -4463,31 +4511,16 @@ async function downloadNeoForgeInstaller(mcVersion, profileRoot, launchId, pinne
     }
   }
 
-  const files = await neoforgeMavenDirs();
-  // Prefer stable releases over betas (e.g. "21.1.50" beats "21.1.49-beta"), then
-  // newest semver. The naive split-by-dot-and-Number-cast trick produces NaN for
-  // any segment containing a dash (every beta does), which makes Array.sort
-  // unstable — so the picked version was effectively random.
-  const isStable = (name) => !/[a-zA-Z]/.test(name);
-  const semverParts = (name) => name
-    .split('.')
-    .map(seg => parseInt(seg, 10))   // "49-beta" → 49 (good enough for ordering)
-    .map(n => Number.isFinite(n) ? n : 0);
-  const matching = files
-    .filter(f => f.type === 'DIRECTORY' && f.name.startsWith(neoPrefix))
-    .map(f => f.name)
-    .sort((a, b) => {
-      const stableDelta = (isStable(b) ? 1 : 0) - (isStable(a) ? 1 : 0);
-      if (stableDelta !== 0) return stableDelta;
-      const pa = semverParts(a);
-      const pb = semverParts(b);
-      for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-        const d = (pb[i] || 0) - (pa[i] || 0);
-        if (d !== 0) return d;
-      }
-      return 0;
-    });
-  const neoVer = (pinned && matching.includes(pinned)) ? pinned : matching[0];
+  let files;
+  try { files = await neoforgeMavenDirs(); }
+  catch (err) {
+    const cached = await cachedInstaller(profileRoot, `neoforge-${neoPrefix}`);
+    if (cached) return cached;
+    throw new Error(`Couldn't reach NeoForge's servers (${err.message})`);
+  }
+  const names = files.filter(f => f.type === 'DIRECTORY').map(f => f.name);
+  const neoVer = (pinned && names.includes(pinned) && String(pinned).startsWith(neoPrefix))
+    ? pinned : mcv.newestNeoforgeBuild(names, neoPrefix);
   if (!neoVer) throw new Error(`No NeoForge build for Minecraft ${mcVersion}`);
   if (neoVer === pinned) emit(launchId, 'log', { message: `[neoforge] Using NeoForge ${pinned} — held back by the crash auto-fix (newer builds broke a mod). Reset it in the instance's settings.\n` });
 
@@ -4497,10 +4530,7 @@ async function downloadNeoForgeInstaller(mcVersion, profileRoot, launchId, pinne
   if (await fs.pathExists(dest)) return dest;
 
   emit(launchId, 'status', { message: `Downloading NeoForge ${neoVer}…` });
-  const url = `https://maven.neoforged.net/releases/net/neoforged/neoforge/${neoVer}/neoforge-${neoVer}-installer.jar`;
-  const r = await fetch(url);
-  if (!r.ok) throw new Error(`NeoForge installer download failed (${r.status}). URL: ${url}`);
-  await fs.writeFile(dest, Buffer.from(await r.arrayBuffer()));
+  await downloadInstaller(`https://maven.neoforged.net/releases/net/neoforged/neoforge/${neoVer}/neoforge-${neoVer}-installer.jar`, dest, 'NeoForge');
   return dest;
 }
 
@@ -4620,48 +4650,6 @@ async function buildNeoForgeJvmArgs(versionId, profileRoot) {
 // Emits progress events via emitModpack(sessionId, …) when a sessionId is set:
 //   - status   { message }      — phase change ("Downloading modpack", "Extracting overrides", …)
 //   - progress { task, total }  — files completed so far
-// Stream a single URL straight to disk with an idle-stall guard. Mirrors the
-// server-side downloadToFile in index.js, adapted to fetch (the launcher uses
-// fetch, not axios). Two problems this fixes versus the old
-// `Buffer.from(await resp.arrayBuffer())` approach:
-//   1. arrayBuffer() buffers the whole jar in RAM — the Pixelmon main mod is
-//      ~400 MB and that spikes memory badly. We stream resp.body to a write
-//      stream instead.
-//   2. fetch has no body timeout — a connection that stalls mid-jar would hang
-//      the install forever (or silently drop the file). We arm a timer on each
-//      data chunk and abort if no bytes arrive for STALL_MS, which surfaces as
-//      a retryable error in downloadModpackFileWithRetry.
-async function streamUrlToFile(url, destPath, headers) {
-  const STALL_MS = 60000;
-  const controller = new AbortController();
-  let stallTimer = null;
-  const armStall = () => {
-    if (stallTimer) clearTimeout(stallTimer);
-    stallTimer = setTimeout(() => controller.abort(), STALL_MS);
-  };
-  armStall(); // also bounds the connect/headers phase
-  let resp;
-  try {
-    resp = await fetch(url, { headers, signal: controller.signal });
-  } catch (e) {
-    if (stallTimer) clearTimeout(stallTimer);
-    throw e;
-  }
-  if (!resp.ok || !resp.body) {
-    if (stallTimer) clearTimeout(stallTimer);
-    const err = new Error(`HTTP ${resp.status}`);
-    err.status = resp.status;
-    throw err;
-  }
-  try {
-    const body = Readable.fromWeb(resp.body);
-    body.on('data', armStall);
-    await pipeline(body, fs.createWriteStream(destPath));
-  } finally {
-    if (stallTimer) clearTimeout(stallTimer);
-  }
-}
-
 // Download one modpack file, trying each mirror URL up to MAX_ATTEMPTS times
 // with backoff. Modrinth usually lists only a single CDN URL, so without
 // per-URL retry a lone transient blip mid-stream (very likely on the big
@@ -4677,7 +4665,7 @@ async function downloadModpackFileWithRetry(urls, destPath, headers, bailIfCance
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       bailIfCancelled();
       try {
-        await streamUrlToFile(url, destPath, headers);
+        await downloadFile(url, destPath, { headers });
         return true;
       } catch (e) {
         await fs.remove(destPath).catch(() => {});

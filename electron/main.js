@@ -15,6 +15,7 @@ let tray = null;
 // peg the CPU respawning forever; isQuitting suppresses restarts during a normal
 // shutdown (before-quit kills it on purpose).
 let isQuitting = false;
+let relaunchAfterQuit = false;
 let backendRestartAttempts = 0;
 let lastBackendStart = 0;
 const MAX_BACKEND_RESTARTS = 5;
@@ -38,6 +39,9 @@ if (!gotInstanceLock) {
   // (or hits a shortcut). Restore + show + focus the existing window instead
   // of letting a duplicate spawn.
   app.on('second-instance', () => {
+    // Opened again while the last session is still saving its servers: come
+    // back once that's done instead of ignoring the click.
+    if (isQuitting) { relaunchAfterQuit = true; return; }
     // Still starting up — the splash is what's on screen.
     if (splashWindow && !splashWindow.isDestroyed()) { splashWindow.focus(); return; }
     if (!mainWindow) return;
@@ -55,6 +59,10 @@ app.commandLine.appendSwitch('force-device-scale-factor', '1');
 function getLogPath() {
   return path.join(app.getPath('userData'), 'minedash-main.log');
 }
+// Keep one previous log; appended to forever, it only ever grew.
+try {
+  if (app.isPackaged && fs.statSync(getLogPath()).size > 5 * 1024 * 1024) fs.renameSync(getLogPath(), `${getLogPath()}.old`);
+} catch (_) { /* no log yet */ }
 function log(...args) {
   const line = `[${new Date().toISOString()}] ${args.join(' ')}\n`;
   process.stdout.write(line);
@@ -115,12 +123,21 @@ function startBackend() {
     // Normal shutdown (before-quit killed it on purpose) — don't resurrect it.
     if (isQuitting) return;
 
+    // Another program has the port: restarting can't help, saying so can.
+    if (code === PORT_IN_USE_EXIT_CODE) {
+      dialog.showErrorBox('MineDash can\'t start',
+        'Another program on this PC is using port 3001, which MineDash needs. Close it (or restart the PC) and open MineDash again.');
+      return;
+    }
+
     // If it had been up for a while it was healthy; this is a fresh fault, so
     // reset the budget. Only genuine rapid crash-loops should hit the cap.
     if (Date.now() - lastBackendStart > 60_000) backendRestartAttempts = 0;
 
     if (backendRestartAttempts >= MAX_BACKEND_RESTARTS) {
       log(`[Electron] Backend crashed ${MAX_BACKEND_RESTARTS}× in quick succession — giving up auto-restart.`);
+      dialog.showErrorBox('MineDash stopped working',
+        `Its background service keeps crashing, so nothing will load. Restart MineDash; if it happens again, the reason is at the end of:\n\n${getLogPath()}`);
       return;
     }
     backendRestartAttempts++;
@@ -128,6 +145,29 @@ function startBackend() {
     // Small delay so a port still held by the dying process is released first.
     setTimeout(() => { if (!isQuitting) startBackend(); }, 1000);
   });
+}
+
+const PORT_IN_USE_EXIT_CODE = 98; // keep in sync with backend/index.js
+
+// Ask the backend to stop every running Minecraft server (saving its world) and
+// exit, and wait for it. Killing it outright ended the servers mid-game, or left
+// a run.bat server's JVM running with nothing attached to it.
+let backendStopping = null;
+function stopBackend() {
+  const proc = backendProcess;
+  if (!proc) return Promise.resolve();
+  if (backendStopping) return backendStopping;
+  log('[Electron] Stopping the backend…');
+  backendStopping = new Promise((resolve) => {
+    // The backend gives servers 45 s before ending them; this is past that.
+    const giveUp = setTimeout(() => { log('[Electron] Backend didn\'t stop — killing it'); proc.kill(); resolve(); }, 60000);
+    proc.once('exit', () => { clearTimeout(giveUp); resolve(); });
+    const req = http.request({ host: '127.0.0.1', port: 3001, path: '/api/shutdown', method: 'POST' }, res => res.resume());
+    req.on('error', () => proc.kill()); // not answering — nothing left to wait for
+    req.setTimeout(5000, () => req.destroy(new Error('timeout')));
+    req.end();
+  });
+  return backendStopping;
 }
 
 // ─── Backend Ready Check ───────────────────────────────────────────────────────
@@ -142,6 +182,8 @@ function waitForBackend(retries = 100, delay = 150) {
         res.resume();
         resolve();
       });
+      // A timeout ends up here too (destroy emits it). Retrying from both places
+      // doubled the number of probes with every timeout.
       req.on('error', () => {
         if (retries-- <= 0) {
           reject(new Error('Backend failed to start within timeout'));
@@ -149,14 +191,7 @@ function waitForBackend(retries = 100, delay = 150) {
           setTimeout(attempt, delay);
         }
       });
-      req.setTimeout(400, () => {
-        req.destroy();
-        if (retries-- <= 0) {
-          reject(new Error('Backend timed out'));
-        } else {
-          setTimeout(attempt, delay);
-        }
-      });
+      req.setTimeout(400, () => req.destroy(new Error('timeout')));
     };
     attempt();
   });
@@ -335,9 +370,11 @@ async function createWindow(backendReady = Promise.resolve()) {
   mainWindow.on('maximize',   () => mainWindow?.webContents.send('window-maximized', true));
   mainWindow.on('unmaximize', () => mainWindow?.webContents.send('window-maximized', false));
 
-  // Open external links in system browser
+  // Open external links in system browser. Web and mail links only: mod
+  // descriptions are written by strangers, and openExternal on a file:// or a
+  // custom-protocol link runs whatever is registered for it.
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url);
+    if (/^(https?|mailto):/i.test(url)) shell.openExternal(url);
     return { action: 'deny' };
   });
 
@@ -503,7 +540,12 @@ function setupAutoUpdater() {
 
 // Renderer asks us to quit and run the installer. The installer swaps the
 // binary and relaunches into the new version.
-ipcMain.on('updater-quit-and-install', () => {
+ipcMain.on('updater-quit-and-install', async () => {
+  // Servers are stopped first: once the installer is running it closes
+  // MineDash itself, without waiting for anything to save.
+  isQuitting = true;
+  mainWindow?.hide();
+  await stopBackend();
   autoUpdater.quitAndInstall();
 });
 
@@ -625,12 +667,18 @@ app.on('window-all-closed', () => {
   }
 });
 
-app.on('before-quit', () => {
+app.on('before-quit', (event) => {
   // Mark this as a deliberate shutdown so the backend exit handler doesn't try
-  // to re-fork the process we're intentionally killing here.
+  // to re-fork the process we're intentionally ending here.
   isQuitting = true;
-  if (backendProcess) {
-    backendProcess.kill('SIGTERM');
-    backendProcess = null;
+  if (!backendProcess) {
+    if (relaunchAfterQuit) app.relaunch();
+    return;
   }
+  // Hold the quit until the servers have saved. The windows go right away, so
+  // closing MineDash still feels instant; with no server running it is.
+  event.preventDefault();
+  for (const win of BrowserWindow.getAllWindows()) win.hide();
+  tray?.setToolTip('MineDash — saving your servers…');
+  stopBackend().then(() => { backendProcess = null; app.quit(); });
 });

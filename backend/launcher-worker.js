@@ -22,9 +22,9 @@
 //   Worker → parent:
 //     { kind: 'event', launchId, event, ...data }   — forwarded to socket
 //     { kind: 'jvm_started', pid }                  — parent can SIGKILL the JVM
-//     { kind: 'persist_account', accountsDoc }      — parent writes the refreshed
-//                                                     MS token to accounts.json
-//     { kind: 'persist_settings', settings }        — parent writes settings.json
+//     { kind: 'persist_account', accountId, mcToken } — parent writes the
+//                                                     refreshed MS token to
+//                                                     launcher-accounts.json
 
 // Prefer IPv4 for every outbound HTTP call in this worker process. The parent
 // (backend/index.js) sets this globally, but `dns.setDefaultResultOrder` is
@@ -33,9 +33,9 @@
 // networks, producing "failed to fetch" the moment the user clicks Play.
 require('dns').setDefaultResultOrder('ipv4first');
 
-const { spawn, exec } = require('child_process');
 const fs = require('fs');
 const path = require('path');
+const { killTree } = require('./process-tree');
 
 // Diagnostic log file. Tee'd from the game's stdout/stderr + our own status
 // lines so a launch can be inspected after the fact — the UI currently shows
@@ -55,33 +55,14 @@ function appendLogFile(s) {
 const trackedChildren = new Set();
 let cancelled = false;
 
-function killChild(child) {
-  if (!child || child.killed) return;
-  try {
-    if (process.platform === 'win32' && child.pid) {
-      // taskkill /F /T blows away the entire process tree rooted at the PID
-      // (mclc spawns Java which on Windows may itself spawn helper procs).
-      // Plain child.kill() on Windows only signals the top process and any
-      // children become orphans with no parent to clean them up.
-      exec(`taskkill /F /T /PID ${child.pid}`, () => {});
-    } else {
-      // Try graceful first; SIGKILL'd by the parent if we don't exit in time.
-      try { child.kill('SIGTERM'); } catch {}
-      // 1s later, hard kill if still alive.
-      setTimeout(() => { try { if (!child.killed) child.kill('SIGKILL'); } catch {} }, 1000);
-    }
-  } catch {}
-}
-
 function doCancel() {
   if (cancelled) return;
   cancelled = true;
-  for (const c of Array.from(trackedChildren)) killChild(c);
-  trackedChildren.clear();
-  // Give the kill commands a beat to land before we exit so the parent gets
-  // a clean exit code instead of a SIGKILL. The parent has its own 2.5s
-  // safety net if this drags.
-  setTimeout(() => process.exit(0), 400);
+  // The whole tree of each child, and wait for it: exiting while a kill is
+  // still starting leaves the game's window open with nothing managing it. The
+  // parent has its own 2.5s safety net if this drags.
+  Promise.all(Array.from(trackedChildren).map(c => killTree(c.pid)))
+    .finally(() => process.exit(0));
 }
 
 // Emit helper — forwards events to the parent over IPC. Mirrors the shape
@@ -177,6 +158,9 @@ async function startLaunch(payload) {
     clearCancel: () => { cancelled = false; },
     trackChild: (c) => { if (c) trackedChildren.add(c); },
     untrackChild: (c) => { if (c) trackedChildren.delete(c); },
+    persistToken: (account) => {
+      try { process.send?.({ kind: 'persist_account', accountId: account.id, mcToken: account.mcToken }); } catch {}
+    },
     // Re-share the dep-crash auto-installer plumbing so a failed launch with
     // missing client mods still triggers the same Modrinth install + retry
     // the in-process path used before the worker refactor.

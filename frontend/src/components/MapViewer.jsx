@@ -40,6 +40,7 @@ function MapViewer({ serverId, server, onError }) {
     try {
       const res = await fetch(`${API}/api/servers/${serverId}/map/status`);
       const data = await res.json();
+      if (!res.ok) throw new Error(data.error);
       setStatus(data);
     } catch (_) {
       onError?.('Failed to load map status');
@@ -115,9 +116,9 @@ function MapViewer({ serverId, server, onError }) {
     try {
       const ep = isOnline ? 'restart' : 'start';
       const res = await fetch(`${API}/api/servers/${serverId}/${ep}`, { method: 'POST' });
-      if (!res.ok) throw new Error();
-    } catch (_) {
-      onError?.(`Failed to ${isOnline ? 'restart' : 'start'} the server`);
+      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error);
+    } catch (err) {
+      onError?.(err.message || `Failed to ${isOnline ? 'restart' : 'start'} the server`);
     } finally {
       setBusy(false);
     }

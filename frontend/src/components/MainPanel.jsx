@@ -49,7 +49,9 @@ function MainPanel({ server, socket, onError, onBack, modpackInstalls, onOpenDet
   const [showDeleteModal, setShowDeleteModal] = useState(false);
   const [serverStats, setServerStats] = useState({ uptime: '0m', players: [] });
   const [storageSize, setStorageSize] = useState('0 MB');
-  const [iconKey] = useState(() => Date.now());
+  // null | 'stopping' | 'stuck' — Stop was pressed and the server is still up.
+  const [stopPhase, setStopPhase] = useState(null);
+  const stopTimer = React.useRef(null);
   const [systemStats, setSystemStats] = useState({ cpu: '0%', ram: '0 MB', ramTotal: '0 MB' });
   const [serverMemStats, setServerMemStats] = useState({ ram: '0 MB', ramPercent: '0%', cpu: '0%' });
   const [history, setHistory] = useState({ cpu: [], ram: [], storage: [] });
@@ -100,8 +102,30 @@ function MainPanel({ server, socket, onError, onBack, modpackInstalls, onOpenDet
     }
   };
 
+  // Whoever stopped it, once it's down the Stop button starts over.
+  React.useEffect(() => {
+    const onStatus = ({ id, status }) => {
+      if (id !== server.id || status !== 'offline') return;
+      clearTimeout(stopTimer.current);
+      setStopPhase(null);
+    };
+    socket.on('server_status_change', onStatus);
+    return () => { socket.off('server_status_change', onStatus); clearTimeout(stopTimer.current); };
+  }, [server.id, socket]);
+
   // Always listen for console events to populate activity timeline regardless of active tab
   React.useEffect(() => {
+    // What happened before this panel was opened is in the console history.
+    let cancelled = false;
+    fetch(`http://localhost:3001/api/servers/${server.id}/logs`)
+      .then(r => r.json())
+      .then(history => {
+        if (cancelled || !Array.isArray(history)) return;
+        const past = history.join('').split('\n').map(parseLogEvent).filter(Boolean).slice(-200)
+          .map((event, i) => ({ ...event, id: `past-${i}` }));
+        setActivityEvents(prev => (prev.length === 0 ? past : prev));
+      })
+      .catch(() => {});
     const handleLog = (data) => {
       const lines = data.split('\n').filter(Boolean);
       for (const line of lines) {
@@ -112,7 +136,7 @@ function MainPanel({ server, socket, onError, onBack, modpackInstalls, onOpenDet
       }
     };
     socket.on(`console_${server.id}`, handleLog);
-    return () => socket.off(`console_${server.id}`, handleLog);
+    return () => { cancelled = true; socket.off(`console_${server.id}`, handleLog); };
   }, [server.id, socket]);
 
   // Sample each metric into history on update for sparklines
@@ -145,6 +169,7 @@ function MainPanel({ server, socket, onError, onBack, modpackInstalls, onOpenDet
 
   React.useEffect(() => {
     let interval;
+    const handlePlayers = (players) => setServerStats(prev => ({ ...prev, players }));
     if (isOnline) {
       const fetchServerStats = async () => {
         try {
@@ -159,16 +184,15 @@ function MainPanel({ server, socket, onError, onBack, modpackInstalls, onOpenDet
       fetchServerStats();
       interval = setInterval(fetchServerStats, 1000);
 
-      socket.on(`players_update_${server.id}`, (players) => {
-        setServerStats(prev => ({ ...prev, players }));
-      });
+      socket.on(`players_update_${server.id}`, handlePlayers);
     } else {
       setServerStats({ uptime: '0m', players: [] });
     }
 
     return () => {
       if (interval) clearInterval(interval);
-      socket.off(`players_update_${server.id}`);
+      // Only ours — without the handler this also unsubscribed the Players tab.
+      socket.off(`players_update_${server.id}`, handlePlayers);
     };
   }, [server.id, isOnline, socket]);
 
@@ -201,12 +225,19 @@ function MainPanel({ server, socket, onError, onBack, modpackInstalls, onOpenDet
     }
   };
 
-  const handleStop = async () => {
+  // Stop asks the server to save and shut down. If it's still up 15 s later the
+  // button turns into Force stop, for a server that has hung.
+  const handleStop = async (force = false) => {
     setLoading(true);
     try {
-      const res = await fetch(`http://localhost:3001/api/servers/${server.id}/stop`, { method: 'POST' });
+      const res = await fetch(`http://localhost:3001/api/servers/${server.id}/stop${force ? '?force=1' : ''}`, { method: 'POST' });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to stop server');
+      if (!force) {
+        setStopPhase('stopping');
+        clearTimeout(stopTimer.current);
+        stopTimer.current = setTimeout(() => setStopPhase(p => (p ? 'stuck' : p)), 15000);
+      }
     } catch (err) {
       console.error(err);
       if (onError) onError(err.message);
@@ -234,6 +265,7 @@ function MainPanel({ server, socket, onError, onBack, modpackInstalls, onOpenDet
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to delete server');
       setShowDeleteModal(false);
+      if (data.warning && onError) onError(data.warning);
       onBack();
     } catch (err) {
       console.error(err);
@@ -252,10 +284,9 @@ function MainPanel({ server, socket, onError, onBack, modpackInstalls, onOpenDet
     { key: 'console', label: 'Overview' },
     { key: 'players', label: 'Players' },
     { key: 'activity', label: 'Activity' },
-    // Vanilla has no mod/plugin support — hide the tab entirely. The Paper
-    // "Plugins" tab is a pure Hangar browser with nothing to show offline, so
-    // it's hidden too; the Mods tab keeps working (installed mods are local).
-    ...(!isVanilla && !(isPaper && !online) ? [{ key: 'mods', label: contentTabLabel }] : []),
+    // Vanilla has no mod/plugin support — hide the tab entirely. Both the Mods
+    // and Plugins tabs keep their installed list offline and drop Browse.
+    ...(!isVanilla ? [{ key: 'mods', label: contentTabLabel }] : []),
     // Live world map (BlueMap) needs a loader/plugin platform — hidden on vanilla
     ...(!isVanilla ? [{ key: 'map', label: 'Map' }] : []),
     // Worlds and Files are purely local — they work offline on every server type.
@@ -267,9 +298,8 @@ function MainPanel({ server, socket, onError, onBack, modpackInstalls, onOpenDet
     { key: 'options', label: 'Options' },
   ];
 
-  // A tab can disappear underneath the user — losing the connection hides the
-  // Paper "Plugins" tab. Derive the visible tab so the panel falls back to
-  // Overview instead of rendering nothing.
+  // Derive the visible tab so the panel falls back to Overview instead of
+  // rendering nothing if the selected one isn't offered.
   const activeTab = tabs.some(t => t.key === selectedTab) ? selectedTab : 'console';
 
   // Listen for tab-switch requests emitted by the crash banner "Fix it" button
@@ -405,7 +435,9 @@ function MainPanel({ server, socket, onError, onBack, modpackInstalls, onOpenDet
               className="w-24 h-24 bg-[var(--c-base)] rounded-2xl overflow-hidden border border-[var(--c-border)] flex-shrink-0 shadow-lg flex items-center justify-center"
             >
               <img
-                src={`http://localhost:3001/api/servers/${server.id}/icon.png?t=${iconKey}`}
+                // Keyed so a new icon also undoes the onError hiding below.
+                key={server.iconUpdatedAt || 0}
+                src={`http://localhost:3001/api/servers/${server.id}/icon.png?t=${server.iconUpdatedAt || 0}`}
                 alt="Icon"
                 className="w-full h-full object-cover"
                 onError={(e) => {
@@ -521,21 +553,36 @@ function MainPanel({ server, socket, onError, onBack, modpackInstalls, onOpenDet
             )}
             {isOnline ? (
               <>
+                {stopPhase === 'stuck' ? (
+                <Tooltip content="It hasn't stopped by itself. This ends it without saving — anything since the last save is lost.">
                 <motion.button
                   whileHover={{ scale: 1.03 }}
                   whileTap={{ scale: 0.95 }}
-                  onClick={handleStop}
+                  onClick={() => handleStop(true)}
                   disabled={loading}
-                  className="flex items-center gap-2 px-5 py-2.5 bg-transparent hover:bg-[var(--c-border)] border border-transparent text-[var(--c-text-primary)] rounded-xl font-bold transition-all duration-200 disabled:opacity-50"
+                  className="flex items-center gap-2 px-5 py-2.5 bg-[var(--c-danger)]/10 hover:bg-[var(--c-danger)]/20 border border-[var(--c-danger)]/30 text-[var(--c-danger)] rounded-xl font-bold transition-all duration-200 disabled:opacity-50"
                 >
                   <Square size={16} />
-                  <span>Stop</span>
+                  <span>Force stop</span>
                 </motion.button>
+                </Tooltip>
+                ) : (
+                <motion.button
+                  whileHover={{ scale: 1.03 }}
+                  whileTap={{ scale: 0.95 }}
+                  onClick={() => handleStop()}
+                  disabled={loading || stopPhase === 'stopping'}
+                  className="flex items-center gap-2 px-5 py-2.5 bg-transparent hover:bg-[var(--c-border)] border border-transparent text-[var(--c-text-primary)] rounded-xl font-bold transition-all duration-200 disabled:opacity-50"
+                >
+                  {stopPhase === 'stopping' ? <Loader2 size={16} className="animate-spin" /> : <Square size={16} />}
+                  <span>{stopPhase === 'stopping' ? 'Stopping…' : 'Stop'}</span>
+                </motion.button>
+                )}
                 <motion.button
                   whileHover={{ scale: 1.03, boxShadow: '0 4px 20px rgba(0, 175, 92, 0.3)' }}
                   whileTap={{ scale: 0.95 }}
                   onClick={onRestartClick}
-                  disabled={loading}
+                  disabled={loading || !!stopPhase}
                   className="flex items-center gap-2 px-5 py-2.5 bg-[#00AF5C] hover:bg-[#00964F] text-white rounded-xl font-bold transition-all duration-200 shadow-sm disabled:opacity-50"
                 >
                   <RefreshCw size={16} />
@@ -677,7 +724,7 @@ function MainPanel({ server, socket, onError, onBack, modpackInstalls, onOpenDet
                     value={isOnline ? `${serverStats.players.length}` : '0'}
                   />
                 </motion.div>
-                <ConsoleViewer serverId={server.id} socket={socket} />
+                <ConsoleViewer serverId={server.id} socket={socket} onError={onError} />
               </>
             )}
             {activeTab === 'players' && <PlayersViewer serverId={server.id} socket={socket} onError={onError} />}

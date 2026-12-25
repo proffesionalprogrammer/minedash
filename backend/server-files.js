@@ -304,7 +304,9 @@ function register(app) {
     try { stat = await fs.stat(target); }
     catch { return res.status(404).json({ error: 'Path not found' }); }
 
-    if (!stat.isDirectory()) return res.download(target, path.basename(target));
+    // `allow`: Express answers 404 for any path with a dot-folder in it, such as
+    // .minedash-client-mods/ or a data folder kept under one.
+    if (!stat.isDirectory()) return res.download(target, path.basename(target), { dotfiles: 'allow' });
 
     res.attachment(`${path.basename(target) || 'server'}.zip`);
     const archive = archiver('zip', { zlib: { level: 6 } });

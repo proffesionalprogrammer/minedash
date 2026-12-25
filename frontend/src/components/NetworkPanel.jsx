@@ -62,11 +62,19 @@ function NetworkPanel({ serverId, socket }) {
     const handler = (p) => {
       if (p.state === 'connected') { setHostState('connected'); setHostDetail(''); }
       else if (p.state === 'connecting') setHostState('connecting');
+      else if (p.state === 'awaiting-reply') setHostState('awaiting-reply');
       else if (p.state === 'failed') { setHostState('failed'); setHostDetail(p.detail || 'Connection failed.'); }
+      else if (p.state === 'closed') {
+        // Ended from the other side, or an unused invite that expired.
+        delete hostSessions[serverId];
+        setHostSessionId(null);
+        setInviteCode('');
+        setHostState('idle');
+      }
     };
     socket.on(channel, handler);
     return () => socket.off(channel, handler);
-  }, [hostSessionId, socket]);
+  }, [hostSessionId, socket, serverId]);
 
   const fetchNetworkInfo = async () => {
     setLoading(true);

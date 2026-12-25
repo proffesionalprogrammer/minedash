@@ -7,6 +7,7 @@ import Tooltip from './Tooltip';
 import ModalPortal from './ModalPortal';
 import { TITLEBAR_OFFSET } from '../lib/titlebar';
 import { isReleaseVersion } from '../lib/mcVersion';
+import { bestVersion } from '../lib/modrinthVersions';
 
 // CurseForge-style modal: "Install <project> — pick a profile to install into"
 // Used for Mod / Resource Pack / Shader / Data Pack installs from the Browse
@@ -231,11 +232,7 @@ export default function ProfilePickerModal({
         const vr = await fetch(`http://localhost:3001/api/modrinth/project/${hit.project_id}/versions?${params}`);
         const vs = await vr.json();
         if (!vr.ok || !Array.isArray(vs) || vs.length === 0) throw new Error('No compatible version found for this profile');
-        vs.sort((a, b) => {
-          const rank = { release: 0, beta: 1, alpha: 2 };
-          return (rank[a.version_type] ?? 3) - (rank[b.version_type] ?? 3);
-        });
-        best = vs[0];
+        best = bestVersion(vs);
       }
       const file = (best.files || []).find(f => f.primary) || (best.files || [])[0];
       if (!file) throw new Error('No downloadable file');

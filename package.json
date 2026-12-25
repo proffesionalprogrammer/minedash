@@ -1,6 +1,6 @@
 {
   "name": "minedash",
-  "version": "1.4.3",
+  "version": "1.5.0",
   "description": "MineDash — Local Minecraft Server Manager",
   "main": "electron/main.js",
   "scripts": {
@@ -28,8 +28,6 @@
     "msmc": "^4.1.0",
     "multer": "^2.1.1",
     "node-datachannel": "^0.32.3",
-    "node-os-utils": "^2.0.3",
-    "pidusage": "^4.0.1",
     "pngjs": "^7.0.0",
     "socket.io": "^4.8.3",
     "yauzl": "^2.10.0"
@@ -65,6 +63,12 @@
           "!runtimes/**",
           "!launcher-accounts.json",
           "!launcher-settings.json",
+          "!launcher-profiles.json",
+          "!storage-location.json",
+          "!running-servers.json",
+          "!*.bak",
+          "!authlib-injector/**",
+          "!test/**",
           "!node_modules/nodemon/**",
           "!node_modules/@types/**",
           "!node_modules/**/test/**",

@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { Search, Download, Star, Loader2, Check, AlertCircle, ChevronLeft, ChevronRight, Package, WifiOff } from 'lucide-react';
+import { Search, Download, Star, Loader2, Check, AlertCircle, ChevronLeft, ChevronRight, Package, Globe, FolderOpen, Upload, Trash2, ToggleLeft, ToggleRight, ExternalLink } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
+import Tooltip from './Tooltip';
+import ModalPortal from './ModalPortal';
 
 const HANGAR_CATEGORIES = [
   'admin-tools', 'chat', 'dev-tools', 'economy', 'farming',
@@ -24,7 +26,163 @@ function fmtDate(d) {
   return Math.floor(days / 365) + ' years ago';
 }
 
-export default function PluginsViewer({ serverId, serverVersion, online = true }) {
+const API = 'http://localhost:3001';
+
+// What's in the server's plugins/ folder: turn off, remove, or drop a .jar in.
+// Works offline — it only reads local files.
+function InstalledPlugins({ serverId, plugins, loading, online, reload, onBrowse, onError }) {
+  const [busy, setBusy] = useState(null); // filename with an action in flight
+  const [pendingDelete, setPendingDelete] = useState(null);
+  const [uploading, setUploading] = useState(false);
+  const [dragDepth, setDragDepth] = useState(0); // a counter: dragleave fires for every child crossed
+  const fileRef = useRef(null);
+
+  const act = async (filename, suffix, method) => {
+    setBusy(filename);
+    try {
+      const r = await fetch(`${API}/api/servers/${serverId}/plugins/${encodeURIComponent(filename)}${suffix}`, { method });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || 'That didn\'t work');
+      await reload();
+    } catch (err) { onError?.(err.message); }
+    setBusy(null);
+  };
+
+  const upload = async (list) => {
+    const files = Array.from(list || []);
+    if (files.length === 0) return;
+    if (files.some(f => !/\.jar$/i.test(f.name))) { onError?.('Plugins are .jar files.'); return; }
+    setUploading(true);
+    try {
+      const fd = new FormData();
+      for (const f of files) fd.append('file', f);
+      const r = await fetch(`${API}/api/servers/${serverId}/files/upload?path=plugins&onConflict=replace`, { method: 'POST', body: fd });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || 'Upload failed');
+      if (d.failed?.length > 0) onError?.(`${d.failed[0].filename}: ${d.failed[0].reason}`);
+      await reload();
+    } catch (err) { onError?.(err.message); }
+    setUploading(false);
+  };
+
+  const hasFiles = (e) => e.dataTransfer?.types?.includes('Files');
+  return (
+    <div
+      className="flex-1 min-h-0 flex flex-col relative"
+      onDragEnter={(e) => { if (hasFiles(e)) { e.preventDefault(); setDragDepth(d => d + 1); } }}
+      onDragOver={(e) => { if (hasFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } }}
+      onDragLeave={(e) => { e.preventDefault(); setDragDepth(d => Math.max(0, d - 1)); }}
+      onDrop={(e) => { e.preventDefault(); setDragDepth(0); upload(e.dataTransfer?.files); }}
+    >
+      {dragDepth > 0 && (
+        <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-[#00AF5C]/10 backdrop-blur-sm border-2 border-dashed border-[#00AF5C] rounded-2xl pointer-events-none">
+          <Upload size={32} className="text-[#00AF5C] mb-2" />
+          <p className="text-sm font-bold text-[var(--c-text-primary)]">Drop plugin .jar files to install</p>
+        </div>
+      )}
+      <div className="flex items-center justify-between mb-3">
+        <p className="text-xs font-medium text-[var(--c-text-secondary)]">Changes take effect the next time the server starts.</p>
+        <button
+          onClick={() => fileRef.current?.click()}
+          disabled={uploading}
+          className="flex items-center gap-2 px-3 py-2 bg-[var(--c-surface-2)] hover:bg-[var(--c-border)] border border-[var(--c-border)] text-[var(--c-text-primary)] rounded-xl text-xs font-bold transition-colors disabled:opacity-50"
+        >
+          {uploading ? <Loader2 size={14} className="animate-spin" /> : <Upload size={14} />} Add .jar
+        </button>
+        <input ref={fileRef} type="file" accept=".jar" multiple className="hidden"
+          onChange={(e) => { const files = Array.from(e.target.files || []); e.target.value = ''; upload(files); }} />
+      </div>
+
+      <div className="flex-1 overflow-y-auto custom-scrollbar -mr-2 pr-2">
+        {loading ? (
+          <div className="flex items-center justify-center py-20"><Loader2 size={24} className="text-[#00AF5C] animate-spin" /></div>
+        ) : plugins.length === 0 ? (
+          <div className="flex flex-col items-center py-20 text-[var(--c-text-muted)]">
+            <Package size={48} className="mb-4 opacity-30" />
+            <p className="font-bold">No plugins installed</p>
+            {online
+              ? <button onClick={onBrowse} className="text-xs font-bold mt-2 text-[#00AF5C] hover:text-[#00964F]">Browse Hangar</button>
+              : <p className="text-xs mt-1">Drop a .jar here, or reconnect to browse Hangar</p>}
+          </div>
+        ) : (
+          <div className="space-y-2">
+            {plugins.map((p) => (
+              <div key={p.name} className="flex items-center gap-4 p-3 bg-[var(--c-surface-2)] border border-[var(--c-border)] rounded-2xl hover:border-[var(--c-text-muted)] transition-colors">
+                <div className={`w-10 h-10 rounded-xl overflow-hidden bg-[#00AF5C]/10 border border-[var(--c-border)] flex-shrink-0 flex items-center justify-center text-[#00AF5C] font-black ${p.enabled ? '' : 'opacity-40'}`}>
+                  {p.iconUrl ? <img src={p.iconUrl} alt="" className="w-full h-full object-cover" /> : p.displayName[0]?.toUpperCase()}
+                </div>
+                <div className={`flex-1 min-w-0 ${p.enabled ? '' : 'opacity-50'}`}>
+                  <div className="flex items-center gap-2">
+                    <h4 className="font-bold text-[var(--c-text-primary)] text-sm truncate">{p.displayName}</h4>
+                    {p.version && <span className="text-xs text-[var(--c-text-muted)] tabular-nums">{p.version}</span>}
+                    {!p.enabled && <span className="text-[10px] uppercase tracking-wider font-bold text-[var(--c-text-muted)]">Off</span>}
+                  </div>
+                  <p className="text-xs text-[var(--c-text-secondary)] truncate">{p.name} · {p.size}</p>
+                </div>
+                <Tooltip content={p.enabled ? 'Turn off' : 'Turn on'}>
+                  <button
+                    onClick={() => act(p.name, '/toggle', 'POST')}
+                    disabled={busy === p.name}
+                    aria-label={p.enabled ? 'Turn off' : 'Turn on'}
+                    className="p-2 text-[var(--c-text-secondary)] hover:text-[var(--c-text-primary)] rounded-xl transition-colors disabled:opacity-50"
+                  >
+                    {p.enabled ? <ToggleRight size={22} className="text-[#00AF5C]" /> : <ToggleLeft size={22} />}
+                  </button>
+                </Tooltip>
+                <Tooltip content="Delete" align="end">
+                  <button
+                    onClick={() => setPendingDelete(p)}
+                    disabled={busy === p.name}
+                    aria-label="Delete"
+                    className="p-2 text-[var(--c-text-muted)] hover:text-[var(--c-danger)] hover:bg-[var(--c-danger)]/10 rounded-xl transition-colors disabled:opacity-50"
+                  >
+                    <Trash2 size={16} />
+                  </button>
+                </Tooltip>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <AnimatePresence>
+        {pendingDelete && (
+          <ModalPortal>
+            <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
+              className="fixed inset-0 bg-[#000000]/80 z-[100] flex items-center justify-center backdrop-blur-sm">
+              <motion.div initial={{ scale: 0.9, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.9, opacity: 0 }}
+                transition={{ type: 'spring', duration: 0.4, bounce: 0.15 }}
+                className="bg-[var(--c-surface-1)] border border-[var(--c-border)] p-6 rounded-3xl w-full max-w-md shadow-2xl mx-4">
+                <div className="flex items-center gap-3 mb-4">
+                  <div className="p-2 bg-[var(--c-danger)]/10 rounded-xl"><Trash2 size={18} className="text-[var(--c-danger)]" /></div>
+                  <h3 className="text-xl font-bold text-[var(--c-text-primary)]">Delete plugin</h3>
+                </div>
+                <p className="text-[var(--c-text-secondary)] text-sm mb-6 leading-relaxed">
+                  Delete <span className="text-[var(--c-text-primary)] font-bold">{pendingDelete.displayName}</span>? Its settings and data in the plugins folder are kept.
+                </p>
+                <div className="flex justify-end gap-3 pt-4 border-t border-[var(--c-border)]">
+                  <button onClick={() => setPendingDelete(null)}
+                    className="px-4 py-2 bg-[var(--c-base)] hover:bg-[var(--c-border)] border border-[var(--c-border)] text-[var(--c-text-primary)] rounded-xl text-sm font-bold transition-colors">
+                    Cancel
+                  </button>
+                  <button onClick={() => { const t = pendingDelete; setPendingDelete(null); act(t.name, '', 'DELETE'); }}
+                    className="px-4 py-2 bg-[var(--c-danger)] hover:bg-[var(--c-danger-hover)] text-white rounded-xl text-sm font-bold transition-colors flex items-center gap-2">
+                    <Trash2 size={16} /> Delete
+                  </button>
+                </div>
+              </motion.div>
+            </motion.div>
+          </ModalPortal>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
+
+export default function PluginsViewer({ serverId, serverVersion, onError, online = true }) {
+  const [selectedView, setView] = useState('installed'); // 'installed' | 'browse'
+  // Browse needs Hangar; fall back to the installed list without a connection.
+  const view = online ? selectedView : 'installed';
   const [query, setQuery] = useState('');
   const [results, setResults] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -32,24 +190,27 @@ export default function PluginsViewer({ serverId, serverVersion, online = true }
   const [page, setPage] = useState(0);
   const [category, setCategory] = useState('');
   const [installing, setInstalling] = useState({});
-  const [installed, setInstalled] = useState({});
-  const [installedFiles, setInstalledFiles] = useState([]);
+  const [plugins, setPlugins] = useState(null); // installed plugins, null while loading
   const [error, setError] = useState(null);
   const [toast, setToast] = useState(null);
   const searchTimeout = useRef(null);
+  const searchSeq = useRef(0); // only the newest search may show its results
   const LIMIT = 20;
 
-  const fetchInstalledFiles = useCallback(async () => {
+  const fetchInstalled = useCallback(async () => {
     try {
-      const res = await fetch(`http://localhost:3001/api/servers/${serverId}/plugins`);
+      const res = await fetch(`${API}/api/servers/${serverId}/plugins`);
       const data = await res.json();
-      if (res.ok && Array.isArray(data)) {
-        setInstalledFiles(data.map(m => (m.slug || m.name || '').toLowerCase()));
-      }
-    } catch {}
-  }, [serverId]);
+      if (!res.ok) throw new Error(data.error || 'Failed to read plugins');
+      setPlugins(data);
+    } catch (err) {
+      onError?.(err.message);
+      setPlugins(prev => prev || []);
+    }
+  }, [serverId, onError]);
 
   const searchPlugins = useCallback(async (q, p = 0, cat = '') => {
+    const seq = ++searchSeq.current;
     setLoading(true);
     setError(null);
     try {
@@ -59,38 +220,31 @@ export default function PluginsViewer({ serverId, serverVersion, online = true }
         offset: String(p * LIMIT),
       });
       if (cat) params.set('category', cat);
+      if (serverVersion) params.set('gameVersion', serverVersion);
 
-      const res = await fetch(`http://localhost:3001/api/hangar/search?${params}`);
+      const res = await fetch(`${API}/api/hangar/search?${params}`);
       const data = await res.json();
+      if (seq !== searchSeq.current) return;
       if (!res.ok) throw new Error(data.error || 'Search failed');
 
       setResults(data.result || []);
       setTotalCount(data.pagination?.count || 0);
     } catch (err) {
+      if (seq !== searchSeq.current) return;
       setError(err.message);
       setResults([]);
     }
     setLoading(false);
   }, [serverVersion]);
 
-  useEffect(() => { fetchInstalledFiles(); }, [fetchInstalledFiles]);
-  useEffect(() => { searchPlugins('', 0, ''); }, [searchPlugins]);
+  // eslint-disable-next-line react-hooks/set-state-in-effect -- fetch-on-mount; setState lands asynchronously in the promise
+  useEffect(() => { fetchInstalled(); }, [fetchInstalled]);
+  const browsing = view === 'browse';
+  // eslint-disable-next-line react-hooks/set-state-in-effect -- fetch when Browse opens
+  useEffect(() => { if (browsing) searchPlugins('', 0, ''); }, [browsing, searchPlugins]);
 
-  // Cross-reference with installed files
-  useEffect(() => {
-    if (installedFiles.length > 0 && results.length > 0) {
-      const map = {};
-      results.forEach(plugin => {
-        const slug = (plugin.namespace?.slug || plugin.name || '').toLowerCase();
-        if (installedFiles.some(f => f === slug || f.includes(slug))) {
-          map[plugin.namespace?.slug || plugin.name] = true;
-        }
-      });
-      if (Object.keys(map).length > 0) {
-        setInstalled(prev => ({ ...prev, ...map }));
-      }
-    }
-  }, [installedFiles, results]);
+  // Hangar slugs we installed; for jars added by hand, the name in plugin.yml.
+  const installedNames = new Set((plugins || []).map(p => (p.slug || p.displayName).toLowerCase()));
 
   const handleQueryChange = (val) => {
     setQuery(val);
@@ -107,77 +261,66 @@ export default function PluginsViewer({ serverId, serverVersion, online = true }
 
   const handlePageChange = (p) => { setPage(p); searchPlugins(query, p, category); };
 
-  const showToast = (msg, isError = false) => {
-    setToast({ msg, isError });
-    setTimeout(() => setToast(null), 4000);
+  const toastTimer = useRef(null);
+  const showToast = (msg, isError = false, link = null) => {
+    setToast({ msg, isError, link });
+    clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast(null), link ? 12000 : 4000);
   };
 
+  // The backend picks the build for this server's version and replaces any
+  // older copy of the plugin.
   const handleInstall = async (plugin) => {
     const slug = plugin.namespace?.slug || plugin.name;
     setInstalling(prev => ({ ...prev, [slug]: true }));
-
     try {
-      // Fetch the latest version for this plugin
-      const params = new URLSearchParams({ limit: '1', offset: '0' });
-      if (serverVersion) params.set('gameVersion', serverVersion);
-
-      const vRes = await fetch(`http://localhost:3001/api/hangar/project/${encodeURIComponent(slug)}/versions?${params}`);
-      const vData = await vRes.json();
-      if (!vRes.ok) throw new Error(vData.error || 'Failed to get plugin versions');
-
-      const versions = vData.result || vData;
-      if (!Array.isArray(versions) || versions.length === 0) {
-        throw new Error('No compatible version found for this server version');
-      }
-
-      const latest = versions[0];
-      const versionName = latest.name;
-
-      // Hangar download URL pattern
-      const downloadUrl = `https://hangar.papermc.io/api/v1/projects/${encodeURIComponent(slug)}/versions/${encodeURIComponent(versionName)}/PAPER/download`;
-      const filename = `${slug}-${versionName}.jar`;
-
-      const iRes = await fetch(`http://localhost:3001/api/servers/${serverId}/plugins/install-hangar`, {
+      const res = await fetch(`${API}/api/servers/${serverId}/plugins/install-hangar`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          downloadUrl,
-          filename,
-          title: plugin.name,
-          slug,
-          iconUrl: plugin.iconUrl || null,
-        }),
+        body: JSON.stringify({ slug, title: plugin.name, iconUrl: plugin.avatarUrl || null }),
       });
-      const iData = await iRes.json();
-      if (!iRes.ok) throw new Error(iData.error || 'Install failed');
-
-      setInstalled(prev => ({ ...prev, [slug]: true }));
-      showToast(`${plugin.name} v${versionName} installed!`);
-      fetchInstalledFiles();
+      const data = await res.json();
+      if (!res.ok) {
+        showToast(data.error || 'Install failed', true, data.externalUrl);
+      } else {
+        showToast(`${plugin.name} ${data.versionName} installed — restart the server to load it.`);
+        fetchInstalled();
+      }
     } catch (err) {
       showToast(err.message, true);
     }
-
     setInstalling(prev => ({ ...prev, [slug]: false }));
   };
 
   const totalPages = Math.ceil(totalCount / LIMIT);
 
-  if (!online) {
-    return (
-      <div className="flex flex-col items-center justify-center h-full text-center px-6">
-        <WifiOff size={32} className="text-[var(--c-text-muted)] mb-3" />
-        <p className="font-bold text-[var(--c-text-primary)]">No internet connection</p>
-        <p className="text-sm text-[var(--c-text-secondary)] mt-1 max-w-sm">
-          Browsing Hangar needs a connection. Your server, its console, and the plugins
-          already installed all keep working.
-        </p>
-      </div>
-    );
-  }
-
   return (
     <div className="flex flex-col h-full relative">
+      {online && (
+        <div className="flex items-center gap-1 p-1 mb-3 self-start bg-[var(--c-surface-1)] border border-[var(--c-border)] rounded-xl">
+          {[
+            { key: 'installed', label: `Installed${plugins?.length ? ` (${plugins.length})` : ''}`, icon: FolderOpen },
+            { key: 'browse', label: 'Browse Hangar', icon: Globe },
+          ].map(({ key, label, icon: Icon }) => (
+            <button
+              key={key}
+              onClick={() => setView(key)}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+                view === key ? 'bg-[#00AF5C]/10 text-[#00AF5C]' : 'text-[var(--c-text-secondary)] hover:text-[var(--c-text-primary)]'
+              }`}
+            >
+              <Icon size={13} /> {label}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {!browsing ? (
+        <InstalledPlugins
+          serverId={serverId} plugins={plugins || []} loading={plugins === null} online={online}
+          reload={fetchInstalled} onBrowse={() => setView('browse')} onError={onError}
+        />
+      ) : (<>
       {/* Search bar */}
       <div className="flex items-center gap-3 mb-3">
         <div className="relative flex-1">
@@ -237,7 +380,7 @@ export default function PluginsViewer({ serverId, serverVersion, online = true }
           <div className="space-y-2">
             {results.map((plugin, idx) => {
               const slug = plugin.namespace?.slug || plugin.name;
-              const isInstalled = installed[slug];
+              const isInstalled = installedNames.has(slug.toLowerCase()) || installedNames.has((plugin.name || '').toLowerCase());
               const isInstalling = installing[slug];
 
               return (
@@ -250,8 +393,8 @@ export default function PluginsViewer({ serverId, serverVersion, online = true }
                 >
                   {/* Icon */}
                   <div className="w-12 h-12 rounded-xl overflow-hidden bg-[var(--c-base)] border border-[var(--c-border)] flex-shrink-0 flex items-center justify-center">
-                    {plugin.iconUrl ? (
-                      <img src={plugin.iconUrl} alt="" className="w-full h-full object-cover" />
+                    {plugin.avatarUrl ? (
+                      <img src={plugin.avatarUrl} alt="" className="w-full h-full object-cover" />
                     ) : (
                       <div className="w-full h-full bg-gradient-to-br from-[#00AF5C]/20 to-[#00AF5C]/5 flex items-center justify-center text-[#00AF5C] text-lg font-black">
                         {plugin.name?.[0] || 'P'}
@@ -333,6 +476,8 @@ export default function PluginsViewer({ serverId, serverVersion, online = true }
         </div>
       )}
 
+      </>)}
+
       {/* Toast */}
       <AnimatePresence>
         {toast && (
@@ -350,6 +495,11 @@ export default function PluginsViewer({ serverId, serverVersion, online = true }
               ? <AlertCircle size={16} />
               : <div className="w-2 h-2 rounded-full bg-[#00AF5C] animate-pulse" />}
             <span className="text-sm font-medium">{toast.msg}</span>
+            {toast.link && (
+              <a href={toast.link} target="_blank" rel="noreferrer" className="flex items-center gap-1 text-sm font-bold text-[#00AF5C] hover:text-[#00964F]">
+                Open download page <ExternalLink size={13} />
+              </a>
+            )}
           </motion.div>
         )}
       </AnimatePresence>

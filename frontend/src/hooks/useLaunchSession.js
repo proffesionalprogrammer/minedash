@@ -79,6 +79,9 @@ export function useLaunchSession({ socket, settings, onProfilesChanged, onError 
   }, [socket]);
 
   const reset = () => {
+    // The Stop safety net (10 s) must not outlive the launch it was for: it
+    // fired into the next one, and the UI forgot a game that was running.
+    clearTimeout(resetTimerRef.current);
     setPhase('idle'); setProgress(0); setStatusText('');
     setFileCount({ current: 0, total: 0 });
     setInstanceId(null);
@@ -209,6 +212,13 @@ export function useLaunchSession({ socket, settings, onProfilesChanged, onError 
           setStatusText(payload.message || 'Launch failed.');
           if (eff.consoleShowOnCrash) setConsoleOpen(true);
           onError?.(payload.message || 'Launch failed');
+          // A relaunch after an automatic fix can fail with MineDash still
+          // hidden in the tray — bring it back, or the error goes unseen.
+          if (hidToTrayRef.current) {
+            hidToTrayRef.current = false;
+            try { window.electronAPI?.windowControls?.showFromTray?.(); } catch { /* older preload */ }
+          }
+          gameLaunchedRef.current = false;
           clearTimeout(resetTimerRef.current);
           resetTimerRef.current = setTimeout(reset, 4000);
         } else if (event === 'close') {

@@ -106,8 +106,19 @@ function toBuf(d) {
 // don't need length framing — just keep each send under the SCTP message cap.
 function sendChunked(dc, buf) {
   if (dc.readyState !== 'open') return;
-  if (buf.length <= CHUNK) { dc.send(buf); return; }
-  for (let i = 0; i < buf.length; i += CHUNK) dc.send(buf.subarray(i, i + CHUNK));
+  try {
+    for (let i = 0; i < buf.length; i += CHUNK) dc.send(buf.subarray(i, i + CHUNK));
+  } catch (_) {
+    // The channel can close between the check and the send. Thrown from a
+    // socket event, this would end the whole backend.
+    try { dc.close(); } catch (_) {}
+  }
+}
+
+// Forget a finished connection. Minecraft's server list opens one per refresh.
+function dropPair(session, socket, dc) {
+  session.sockets.delete(socket);
+  session.channels.delete(dc);
 }
 
 // Backpressure on a socket→datachannel path: pause the socket when the channel's
@@ -170,7 +181,10 @@ function wireConnectionState(id, pc, onConnected) {
   let connectedOnce = false;
   pc.onconnectionstatechange = () => {
     const st = pc.connectionState;
-    if (st === 'connected' && !connectedOnce) {
+    if (st === 'connected' && connectedOnce) {
+      // Back after a short drop ('disconnected' recovers by itself).
+      emitStatus(id, 'connected', { localPort: sessions.get(id)?.localPort });
+    } else if (st === 'connected') {
       connectedOnce = true;
       Promise.resolve()
         .then(() => onConnected && onConnected())
@@ -204,7 +218,7 @@ function bridgeHostChannel(session, dc) {
     pending.length = 0;
   });
   socket.on('data', (buf) => { sendChunked(dc, buf); applyBackpressure(socket, dc); });
-  socket.on('close', () => { try { dc.close(); } catch (_) {} });
+  socket.on('close', () => { dropPair(session, socket, dc); try { dc.close(); } catch (_) {} });
   socket.on('error', () => { try { dc.close(); } catch (_) {} });
 
   dc.onmessage = (ev) => {
@@ -238,7 +252,7 @@ function bridgeFriendSocket(session, socket, dc) {
     if (dcOpen) { sendChunked(dc, buf); applyBackpressure(socket, dc); }
     else pending.push(buf);
   });
-  socket.on('close', () => { try { dc.close(); } catch (_) {} });
+  socket.on('close', () => { dropPair(session, socket, dc); try { dc.close(); } catch (_) {} });
   socket.on('error', () => { try { dc.close(); } catch (_) {} });
 }
 
@@ -246,7 +260,11 @@ async function startFriendListener(session, id) {
   const port = await findFreePort(25565);
   let n = 0;
   const server = net.createServer((socket) => {
-    const dc = session.pc.createDataChannel(`conn-${++n}`);
+    // Throws once the tunnel is down — and Minecraft keeps pinging the address
+    // from its server list, so that's the normal end of a session.
+    let dc;
+    try { dc = session.pc.createDataChannel(`conn-${++n}`); }
+    catch (_) { socket.on('error', () => {}); socket.destroy(); return; }
     bridgeFriendSocket(session, socket, dc);
   });
   server.on('error', (e) => emitStatus(id, 'failed', { detail: 'Local listener error: ' + e.message }));
@@ -304,6 +322,8 @@ function register(app) {
       await s.pc.setRemoteDescription({ type: 'answer', sdp });
       res.json({ ok: true });
     } catch (e) {
+      // Still waiting for a good code, not "connecting".
+      if (s.status === 'connecting') emitStatus(req.params.sessionId, 'awaiting-reply');
       res.status(400).json({ error: 'Invalid reply code' });
     }
   });

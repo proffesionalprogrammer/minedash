@@ -14,8 +14,9 @@
 const path = require('path');
 const fs = require('fs-extra');
 const axios = require('axios');
-const AdmZip = require('adm-zip');
 const { execSync } = require('child_process');
+const { downloadFile } = require('./download');
+const zipStream = require('./zip-stream');
 
 let RUNTIMES_DIR = null;
 
@@ -149,6 +150,7 @@ async function fetchAdoptiumAsset(major) {
     name: bin.package.name,
     link: bin.package.link,
     size: bin.package.size || 0,
+    sha256: bin.package.checksum || null,
     releaseName: release.release_name || `jdk-${major}`,
   };
 }
@@ -180,39 +182,26 @@ async function ensureManagedJava(major, onProgress) {
     throw new Error(`Adoptium returned a ${path.extname(asset.name)} package, which MineDash can't extract on this platform`);
   }
 
-  const dlRes = await axios.get(asset.link, {
-    responseType: 'stream',
-    maxRedirects: 10,
-    timeout: 0, // big file — let the per-chunk progress show liveness instead
-    headers: { 'User-Agent': 'MineDash/1.0 java-installer' },
-  });
-  const total = parseInt(dlRes.headers['content-length'] || asset.size || '0', 10);
-  let downloaded = 0;
   let lastEmitPct = -1;
-  await new Promise((resolve, reject) => {
-    const w = fs.createWriteStream(tempZip);
-    dlRes.data.on('data', (chunk) => {
-      downloaded += chunk.length;
-      if (total > 0) {
-        const pct = Math.min(99, Math.floor((downloaded / total) * 100));
-        // Throttle to whole-percent updates so we don't flood the socket.
-        if (pct !== lastEmitPct) {
-          lastEmitPct = pct;
-          onProgress?.({ phase: 'download', percent: pct, downloaded, total });
-        }
-      }
-    });
-    dlRes.data.pipe(w);
-    w.on('finish', resolve);
-    w.on('error', reject);
-    dlRes.data.on('error', reject);
+  await downloadFile(asset.link, tempZip, {
+    headers: { 'User-Agent': 'MineDash/1.0 java-installer' },
+    sha256: asset.sha256,
+    onProgress: (downloaded, size) => {
+      const total = size || asset.size;
+      if (!(total > 0)) return;
+      const pct = Math.min(99, Math.floor((downloaded / total) * 100));
+      // Throttle to whole-percent updates so we don't flood the socket.
+      if (pct === lastEmitPct) return;
+      lastEmitPct = pct;
+      onProgress?.({ phase: 'download', percent: pct, downloaded, total });
+    },
   });
 
+  // Streamed: unpacking 200 MB in one synchronous go froze every server's
+  // console and the whole UI until it was done.
   onProgress?.({ phase: 'extract', percent: 0 });
-  await fs.ensureDir(extractTmp);
   try {
-    const zip = new AdmZip(tempZip);
-    zip.extractAllTo(extractTmp, true);
+    await zipStream.extractZip(tempZip, extractTmp);
   } catch (err) {
     await fs.remove(tempZip).catch(() => {});
     await fs.remove(extractTmp).catch(() => {});

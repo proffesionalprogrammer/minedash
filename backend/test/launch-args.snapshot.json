@@ -1,7 +1,7 @@
 {
   "offlineWithElyBySkins": {
     "customArgs": [
-      "-javaagent:/data/MineDash/authlib-injector/authlib-injector.jar=ely.by",
+      "-javaagent:/data/MineDash/authlib-injector/authlib-injector.jar=https://authserver.ely.by/api/authlib-injector",
       "-Dauthlibinjector.yggdrasil.prefetched=UFJFRkVUQ0hfTUVUQURBVEE=",
       "-Dauthlibinjector.noShowServerName"
     ]

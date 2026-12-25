@@ -46,6 +46,12 @@ const PLATFORM_CLASS_RE = /^(java|javax|jdk|sun|com\.sun|net\.minecraft|com\.moj
 
 const JAVA_CLASS_BASE = 44; // class file version 69 → Java 25
 
+// The graphics card ran out of video memory (shaderpacks, huge render distance).
+const GPU_OOM_RE = /GpuOutOfMemoryException|GL_OUT_OF_MEMORY|Could not allocate (?:a )?buffer of \d+|out of video memory/i;
+// Windows ran out of memory for the JVM itself (heap set too large for the PC,
+// or everything else using it) — the JVM dies without a crash report.
+const NATIVE_OOM_RE = /insufficient memory for the Java Runtime Environment|Native memory allocation \((?:malloc|mmap)\) failed|unable to create native thread|OutOfMemoryError: Direct buffer memory/i;
+
 const isJar = (f) => /\.jar$/i.test(f) && !f.startsWith('.');
 
 // ── Reading the crash ────────────────────────────────────────────────────────
@@ -151,6 +157,15 @@ function diagnose(logText, { side = 'client' } = {}) {
 
   if (/OutOfMemoryError: (?:Java heap space|GC overhead limit exceeded)/i.test(section)) findings.push({ kind: 'oom' });
 
+  // Running out of a resource is not a mod bug, whatever mod happened to be
+  // asking for it. Sodium is in every terrain stack trace because it uploads
+  // the chunk meshes — blaming it for a full graphics card swapped a working
+  // Sodium out from under a user whose shaderpack had used up all 12 GB of VRAM.
+  const gpuOom = GPU_OOM_RE.test(section);
+  const nativeOom = NATIVE_OOM_RE.test(all.slice(-60000));
+  if (gpuOom) findings.push({ kind: 'gpu-oom' });
+  if (nativeOom) findings.push({ kind: 'native-oom' });
+
   // `java.util.zip.ZipException`, not the `ensureOpenOrZipException(` stack
   // frame, and not "ZipFile closed" (NeoForge closing jars after a failed start).
   if (/zip END header not found|java\.util\.zip\.ZipException(?!: ZipFile closed)|Invalid or corrupt jarfile|error in opening zip file|zip file is empty|Invalid CEN header|is not a valid (?:mod )?(?:file|jar)/i.test(section)) {
@@ -184,7 +199,7 @@ function diagnose(logText, { side = 'client' } = {}) {
   // Code compiled against a different game/loader build than the one running.
   const isLinkage = /NoSuchMethodError|NoSuchFieldError|AbstractMethodError|IncompatibleClassChangeError|NoClassDefFoundError|ClassNotFoundException/.test(section);
   const crashed = /---- Minecraft Crash Report ----|Exception in thread|Encountered an unexpected exception|Failed to start the minecraft server|Exception caught during firing event|has failed to load correctly|encountered an error during|Could not execute entrypoint|ModLoadingException|Mixin apply|MixinTransformerError/i.test(section);
-  if (crashed && (named.length || inStack.length || classes.length)) {
+  if (crashed && !gpuOom && !nativeOom && (named.length || inStack.length || classes.length)) {
     findings.push({ kind: 'mod', ids: [...new Set([...named, ...inStack])], named, classes, mixin: isMixin, linkage: isLinkage });
   }
 
@@ -208,7 +223,8 @@ function diagnose(logText, { side = 'client' } = {}) {
 // to a normal quit) — the caller's cue to run fixCrash at all.
 function looksLikeCrash(logText) {
   const t = String(logText || '').slice(-200000);
-  return /---- Minecraft Crash Report ----|#@!@# Game crashed!|Exception in thread "(?:main|Render thread|Server thread)"|Encountered an unexpected exception|Failed to start (?:the minecraft server|FML)|MixinTransformerError|UnsupportedClassVersionError|OutOfMemoryError|ModLoadingException|Could not execute entrypoint/i.test(t);
+  return /---- Minecraft Crash Report ----|#@!@# Game crashed!|Exception in thread "(?:main|Render thread|Server thread)"|Encountered an unexpected exception|Failed to start (?:the minecraft server|FML)|MixinTransformerError|UnsupportedClassVersionError|OutOfMemoryError|ModLoadingException|Could not execute entrypoint/i.test(t)
+    || NATIVE_OOM_RE.test(t.slice(-60000));
 }
 
 // ── Mapping culprits to jars ─────────────────────────────────────────────────
@@ -368,6 +384,9 @@ async function fetchProject(projectId, { api, headers }) {
  *                                            cutoffMs (older than the current
  *                                            one); returns the build or null
  *        unpinLoader() -> Promise            release that hold again
+ *        disableShaders() -> Promise<string|null>  turn the shaderpack off;
+ *                                            returns its name, null if none was on
+ *        lowerRam() -> Promise<string|null>  shrink a heap too big for the PC
  */
 async function fixCrash(findings, ctx) {
   const { modsDir, root, backupDir, cacheDir, loader, side, gameVersion, api, headers, tried, hooks = {} } = ctx;
@@ -410,6 +429,30 @@ async function fixCrash(findings, ctx) {
         else report.push("It ran out of memory, and there's no more RAM to give it. Close other programs or remove some mods.");
       } else if (n >= 2) {
         report.push('It keeps running out of memory even after raising the limit. A mod may be leaking memory — try removing recently added mods.');
+      }
+      continue;
+    }
+
+    // ── Graphics card out of memory: turn the shaderpack off (lossless) ──
+    if (f.kind === 'gpu-oom') {
+      const pack = hooks.disableShaders && once('crash|shaders-off') ? await hooks.disableShaders() : null;
+      if (pack) {
+        actions.push({ text: `turned off the shaderpack ${pack} — your graphics card ran out of video memory` });
+        log(`[auto-fix] Your graphics card ran out of video memory with the shaderpack ${pack} — turned shaders off. Turn them back on with K in-game (try a lower render distance or a lighter pack).\n`);
+      } else {
+        report.push('Your graphics card ran out of video memory. Lower the render distance, or use a lighter shaderpack (or none).');
+      }
+      continue;
+    }
+
+    // ── Windows out of memory for Java: the heap is too big for this PC ──
+    if (f.kind === 'native-oom') {
+      const to = hooks.lowerRam && once('crash|native-oom') ? await hooks.lowerRam() : null;
+      if (to) {
+        actions.push({ text: `lowered the memory for this instance to ${to} — your PC ran out of memory` });
+        log(`[auto-fix] Your PC ran out of memory — the game was given more RAM than Windows could spare alongside everything else. Using ${to} for this instance (change it in the instance's settings).\n`);
+      } else {
+        report.push('Your PC ran out of memory. Give the game less RAM (6–8 GB is plenty for most packs) or close other programs.');
       }
       continue;
     }

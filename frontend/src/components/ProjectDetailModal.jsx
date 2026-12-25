@@ -271,7 +271,7 @@ export default function ProjectDetailModal({
       onServerInstall?.({
         project_id: activeProjectId,
         title:    project?.title    || activeSeedHit?.title,
-        author:   project?.team     || activeSeedHit?.author,
+        author:   activeSeedHit?.author,
         icon_url: project?.icon_url || activeSeedHit?.icon_url,
         // Server installs need the loader/MC context which is the server's,
         // not ours — caller already has it.
@@ -291,7 +291,7 @@ export default function ProjectDetailModal({
       onServerInstall?.({
         project_id: activeProjectId,
         title:    project?.title    || activeSeedHit?.title,
-        author:   project?.team     || activeSeedHit?.author,
+        author:   activeSeedHit?.author,
         icon_url: project?.icon_url || activeSeedHit?.icon_url,
         forcedVersion: version,
       });
@@ -339,12 +339,13 @@ export default function ProjectDetailModal({
 
   // ── Header content (uses project if loaded, else seed hit) ─────────────
   const headerTitle   = project?.title    || activeSeedHit?.title || 'Loading…';
-  const headerAuthor  = project?.team     || activeSeedHit?.author;
+  // Only the search hit has the author's name; project.team is an internal ID.
+  const headerAuthor  = activeSeedHit?.author;
   const headerIcon    = project?.icon_url || activeSeedHit?.icon_url;
   const headerDls     = project?.downloads ?? activeSeedHit?.downloads;
   const headerFollows = project?.followers ?? activeSeedHit?.follows;
   const license = licenseLabel(project);
-  const isMonetised = project?.monetization_status === 'monetized' || project?.monetization_status === 'force-demonetized';
+  const isMonetised = project?.monetization_status === 'monetized';
 
   // ── Action row ─────────────────────────────────────────────────────────
   const installLabel = (() => {

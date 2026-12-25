@@ -207,31 +207,24 @@ function ModsViewer({ serverId, serverVersion, serverType, socket, onError, modp
   };
 
   // ── Bulk actions ───────────────────────────────────────────────────────────
-  const handleBulkEnable = async () => {
-    const targets = filteredMods.filter(m => selected.has(m.name) && !m.enabled);
-    await Promise.all(targets.map(m =>
-      fetch(`http://localhost:3001/api/servers/${serverId}/mods/${encodeURIComponent(m.name)}/toggle`, { method: 'POST' })
-    ));
+  // One request per mod; says how many didn't go through and why (usually: the
+  // server is running and has the jars open).
+  const bulk = async (names, suffix, method) => {
+    const errors = (await Promise.all(names.map(async (name) => {
+      try {
+        const r = await fetch(`http://localhost:3001/api/servers/${serverId}/mods/${encodeURIComponent(name)}${suffix}`, { method });
+        return r.ok ? null : ((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
+      } catch (err) { return err.message; }
+    }))).filter(Boolean);
+    if (errors.length > 0) onError?.(`${errors.length} of ${names.length} mods couldn't be changed: ${errors[0]}`);
     exitMultiSelect();
     fetchMods();
   };
-
-  const handleBulkDisable = async () => {
-    const targets = filteredMods.filter(m => selected.has(m.name) && m.enabled);
-    await Promise.all(targets.map(m =>
-      fetch(`http://localhost:3001/api/servers/${serverId}/mods/${encodeURIComponent(m.name)}/toggle`, { method: 'POST' })
-    ));
-    exitMultiSelect();
-    fetchMods();
-  };
-
+  const handleBulkEnable = () => bulk(filteredMods.filter(m => selected.has(m.name) && !m.enabled).map(m => m.name), '/toggle', 'POST');
+  const handleBulkDisable = () => bulk(filteredMods.filter(m => selected.has(m.name) && m.enabled).map(m => m.name), '/toggle', 'POST');
   const handleBulkDelete = async () => {
-    await Promise.all([...selected].map(name =>
-      fetch(`http://localhost:3001/api/servers/${serverId}/mods/${encodeURIComponent(name)}`, { method: 'DELETE' })
-    ));
+    await bulk([...selected], '', 'DELETE');
     setBulkDeleteConfirm(false);
-    exitMultiSelect();
-    fetchMods();
   };
 
   // ── Single-mod actions ─────────────────────────────────────────────────────
@@ -243,7 +236,7 @@ function ModsViewer({ serverId, serverVersion, serverType, socket, onError, modp
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to toggle mod');
       setMods(prev => prev.map(m => m.name === originalName
-        ? { ...m, name: data.newName, displayName: data.newName.replace('.disabled', ''), enabled: data.enabled }
+        ? { ...m, name: data.newName, enabled: data.enabled }
         : m
       ));
     } catch (err) {

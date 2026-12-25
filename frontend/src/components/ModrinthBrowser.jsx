@@ -4,6 +4,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import Select from './Select';
 import ModalPortal from './ModalPortal';
 import Tooltip from './Tooltip';
+import { bestVersion } from '../lib/modrinthVersions';
 
 const CATEGORIES = [
   'adventure','decoration','economy','equipment','food','game-mechanics',
@@ -59,6 +60,7 @@ export default function ModrinthBrowser({ serverId, serverVersion, serverType, o
   // a confirm dialog. Resolving the promise retries the same call with force=true.
   const [clientOnlyConfirm, setClientOnlyConfirm] = useState(null);
   const searchTimeout = useRef(null);
+  const searchSeq = useRef(0); // only the newest search may show its results
   const LIMIT = 20;
 
   const isDatapack = projectType === 'datapack';
@@ -72,7 +74,8 @@ export default function ModrinthBrowser({ serverId, serverVersion, serverType, o
     return '';
   };
 
-  const searchMods = useCallback(async (q, p=0, cat='', sort='relevance', attempt=0) => {
+  const searchMods = useCallback(async (q, p=0, cat='', sort='relevance', attempt=0, seq=++searchSeq.current) => {
+    if (seq !== searchSeq.current) return; // a retry of a search since replaced
     setLoading(true); setError(null);
     try {
       const params = new URLSearchParams({ query: q, limit: LIMIT.toString(), offset: (p*LIMIT).toString() });
@@ -86,6 +89,7 @@ export default function ModrinthBrowser({ serverId, serverVersion, serverType, o
 
       const res = await fetch(`http://localhost:3001/api/modrinth/search?${params}`);
       const data = await res.json();
+      if (seq !== searchSeq.current) return;
       if (!res.ok) throw new Error(data.error || 'Search failed');
       setResults(data.hits || []);
       setTotalHits(data.total_hits || 0);
@@ -93,8 +97,9 @@ export default function ModrinthBrowser({ serverId, serverVersion, serverType, o
       // Auto-retry once — the proxy occasionally fails under burst load
       // (Modrinth rate-limit window). Don't surface the error until the
       // second attempt also fails.
+      if (seq !== searchSeq.current) return;
       if (attempt === 0) {
-        setTimeout(() => searchMods(q, p, cat, sort, 1), 1500);
+        setTimeout(() => searchMods(q, p, cat, sort, 1, seq), 1500);
         return;
       }
       setError(err.message); setResults([]);
@@ -111,7 +116,7 @@ export default function ModrinthBrowser({ serverId, serverVersion, serverType, o
       const res = await fetch(endpoint);
       const data = await res.json();
       if (res.ok && Array.isArray(data)) {
-        setInstalledFiles(data.map(m => (m.name || '').toLowerCase()));
+        setInstalledFiles(data.map(m => ({ name: (m.name || '').toLowerCase(), projectId: m.projectId || null })));
       }
     } catch {}
   }, [serverId, isDatapack]);
@@ -123,10 +128,16 @@ export default function ModrinthBrowser({ serverId, serverVersion, serverType, o
   useEffect(() => {
     if (installedFiles.length > 0 && results.length > 0) {
       const map = {};
+      // By project ID, which the Mods tab has for anything Modrinth knows. A
+      // file we can't identify is matched on its whole name before the version
+      // ("create-1.21…" is Create; "createaddition-…" isn't).
+      const stem = (s) => s.replace(/[^a-z0-9]/g, '');
+      const unknown = new Set(installedFiles.filter(f => !f.projectId)
+        .map(f => stem(f.name.replace(/\.(jar|zip)(\.disabled)?$/, '').split(/[-_+ ]v?\d/)[0].replace(/[-_](fabric|forge|neoforge|quilt|mc)$/, ''))));
+      const ids = new Set(installedFiles.map(f => f.projectId).filter(Boolean));
       results.forEach(mod => {
-        const slug = (mod.slug || '').toLowerCase();
-        const title = (mod.title || '').toLowerCase().replace(/\s+/g, '');
-        if (installedFiles.some(f => f.includes(slug) || (title && f.includes(title)))) {
+        if (ids.has(mod.project_id)
+          || unknown.has(stem((mod.slug || '').toLowerCase())) || unknown.has(stem((mod.title || '').toLowerCase()))) {
           map[mod.project_id] = true;
         }
       });
@@ -200,17 +211,7 @@ export default function ModrinthBrowser({ serverId, serverVersion, serverType, o
       const vs = await res.json();
       if (!res.ok || !Array.isArray(vs) || vs.length === 0) throw new Error('No compatible version found');
 
-      // Prefer release > beta > alpha; tie-break by newest date_published so
-      // we never install an older release (v82) when a newer one (v92) is
-      // available. Modrinth's order isn't reliable once filters are applied.
-      const sorted = [...vs].sort((a,b) => {
-        const p = {release:0,beta:1,alpha:2};
-        const ta = p[a.version_type] ?? 3;
-        const tb = p[b.version_type] ?? 3;
-        if (ta !== tb) return ta - tb;
-        return (Date.parse(b.date_published || '') || 0) - (Date.parse(a.date_published || '') || 0);
-      });
-      const best = sorted[0];
+      const best = bestVersion(vs);
       const file = best.files.find(f=>f.primary) || best.files[0];
       if (!file) throw new Error('No downloadable file');
 
@@ -253,7 +254,7 @@ export default function ModrinthBrowser({ serverId, serverVersion, serverType, o
         const d = await r.json();
         if (!r.ok) throw new Error(d.error || 'Install failed');
         setInstalled(prev => ({...prev, [project.project_id]: true}));
-        showToast(`${project.title} installed to world/datapacks!`);
+        showToast(`${project.title} added to this server's active world!`);
       } else {
         // Single mod install — pass dep info so backend can auto-resolve required deps
         const requiredDeps = (best.dependencies || [])
